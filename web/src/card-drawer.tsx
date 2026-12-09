@@ -122,11 +122,24 @@ export function CardDrawer({
 
   const active = runs.find((run) => isActiveRun(run.status)) ?? null;
   const latest = active ?? runs[0] ?? null;
-  const planning = latest?.status === "queued" || latest?.status === "planning" || latest?.status === "planned";
-  const activeTab = tab ?? (planning ? "plan" : null);
+  const defaultTab: ArtifactName | null = latest
+    ? latest.status === "planned" || latest.status === "planning" || latest.status === "queued"
+      ? "plan"
+      : artifacts?.pr_preview
+        ? "pr_preview"
+        : artifacts?.plan
+          ? "plan"
+          : null
+    : null;
+  const activeTab = tab ?? defaultTab;
 
   useEffect(() => {
     if (!latest || !activeTab) return;
+    if (!artifacts) return;
+    if (artifacts[activeTab] === false) {
+      setArtifactError(null);
+      return;
+    }
     if (texts[activeTab] !== undefined) return;
     let cancelled = false;
     setArtifactError(null);
@@ -141,7 +154,7 @@ export function CardDrawer({
     return () => {
       cancelled = true;
     };
-  }, [latest, activeTab, texts]);
+  }, [latest, activeTab, artifacts, texts]);
 
   async function patch(body: Parameters<typeof api.updateCard>[1]) {
     if (!card) return;
@@ -326,45 +339,30 @@ export function CardDrawer({
               {planWaitHint ? <p className="hint">{planWaitHint}</p> : null}
               {planBlock && !runBlock ? <p className="hint">{planBlock}</p> : null}
               {runBlock && runBlock !== planWaitHint ? <p className="hint">{runBlock}</p> : null}
-              {latest ? <p className="hint">Latest run: {runStatusLabel(latest.status)}</p> : null}
+              {latest ? (
+                <p className="hint">
+                  Latest run: {runStatusLabel(latest.status)}
+                  {!active && latest.status === "planned" && card.planApproval === "pending"
+                    ? " — review the Plan Card below, then click Approve plan."
+                    : !active && latest.status === "planned" && card.planApproval === "approved"
+                      ? " — approved. Click Start run to build."
+                      : ""}
+                </p>
+              ) : null}
             </section>
           )}
 
-          {clientView ? null : (
-            <RouteEditor
-              route={card.route}
-              providers={providers}
-              disabled={busy || Boolean(active)}
-              disabledReason={active ? "A run is already going." : null}
-              onSave={async (route) => {
-                await patch({ route });
-              }}
-            />
+          {clientView || !active ? null : (
+            <section className="stack">
+              <h3>Live terminal</h3>
+              <Terminal
+                runId={active.id}
+                onDone={() => {
+                  void refresh().catch((err: unknown) => setError(errorMessage(err)));
+                }}
+              />
+            </section>
           )}
-
-          {latest ? (
-            <section className="stack tight">
-              <h3>{clientView ? "Review" : "Critic"}</h3>
-              <span className={verdictClass(latest.verdict ?? card.latestVerdict)}>
-                {verdictLabel(latest.verdict ?? card.latestVerdict, clientView)}
-              </span>
-            </section>
-          ) : null}
-
-          {latest || card.prUrl ? (
-            <section className="stack tight">
-              <h3>{clientView ? "Change" : "Pull request"}</h3>
-              {card.prUrl ? (
-                <a href={card.prUrl} target="_blank" rel="noreferrer">
-                  {clientView ? "Change" : "Open pull request"}
-                </a>
-              ) : latest?.status === "pr_ready" && (demo || latest.dryRun) ? (
-                <p>Demo run, no pull request.</p>
-              ) : (
-                <p className="hint">No pull request yet.</p>
-              )}
-            </section>
-          ) : null}
 
           {clientView || !latest ? null : (
             <section className="stack">
@@ -384,26 +382,56 @@ export function CardDrawer({
               <Banner message={artifactError} />
               {activeTab && texts[activeTab] !== undefined ? (
                 <pre className={activeTab === "diff" ? "artifact clip" : "artifact"}>{texts[activeTab]}</pre>
+              ) : activeTab && artifacts && artifacts[activeTab] === false ? (
+                <p className="hint">Not written yet.</p>
               ) : activeTab ? (
                 <p className="hint">Loading…</p>
               ) : (
                 <p className="hint">Choose an artifact.</p>
               )}
-              {artifacts && activeTab && artifacts[activeTab] === false && texts[activeTab] === undefined ? (
-                <p className="hint">Not written yet.</p>
-              ) : null}
             </section>
           )}
 
-          {clientView || !latest ? null : (
+          {latest && (latest.mode !== "plan" || latest.verdict || card.latestVerdict) ? (
+            <section className="stack tight">
+              <h3>{clientView ? "Review" : "Critic"}</h3>
+              <span className={verdictClass(latest.verdict ?? card.latestVerdict)}>
+                {verdictLabel(latest.verdict ?? card.latestVerdict, clientView)}
+              </span>
+            </section>
+          ) : null}
+
+          {card.prUrl || (latest && latest.mode !== "plan") ? (
+            <section className="stack tight">
+              <h3>{clientView ? "Change" : "Pull request"}</h3>
+              {card.prUrl ? (
+                <a href={card.prUrl} target="_blank" rel="noreferrer">
+                  {clientView ? "Change" : "Open pull request"}
+                </a>
+              ) : latest?.status === "pr_ready" && (demo || latest.dryRun) ? (
+                <p>Demo run, no pull request.</p>
+              ) : (
+                <p className="hint">No pull request yet.</p>
+              )}
+            </section>
+          ) : null}
+
+          {clientView ? null : (
+            <RouteEditor
+              route={card.route}
+              providers={providers}
+              disabled={busy || Boolean(active)}
+              disabledReason={active ? "A run is already going." : null}
+              onSave={async (route) => {
+                await patch({ route });
+              }}
+            />
+          )}
+
+          {clientView || active || !latest ? null : (
             <section className="stack">
-              <h3>Live terminal</h3>
-              <Terminal
-                runId={latest.id}
-                onDone={() => {
-                  void refresh().catch((err: unknown) => setError(errorMessage(err)));
-                }}
-              />
+              <h3>Run log</h3>
+              <Terminal runId={latest.id} />
             </section>
           )}
 

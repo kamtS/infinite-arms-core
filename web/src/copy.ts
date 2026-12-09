@@ -39,7 +39,6 @@ const COLUMN_HINTS: Record<ColumnId, string> = {
 const ACTIVE: ReadonlySet<RunStatus> = new Set([
   "queued",
   "planning",
-  "planned",
   "building",
   "verifying",
   "reviewing"
