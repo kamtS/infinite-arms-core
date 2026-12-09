@@ -1,0 +1,23 @@
+import type { FactoryManifest } from "@infinite-arms/shared";
+import type { BoardAdapter, FactoryStore, GithubGateway } from "../contracts.js";
+import { createAsanaBoardAdapter } from "./asana.js";
+import { createBuiltinBoardAdapter } from "./builtin.js";
+import type { ExternalBoardAdapter, RemoteBoardOptions } from "./external.js";
+import { createGithubIssuesBoardAdapter } from "./github-issues.js";
+import { createTrelloBoardAdapter } from "./trello.js";
+
+export interface BoardAdapterDeps extends RemoteBoardOptions {
+  store: FactoryStore;
+  github: GithubGateway;
+}
+
+export function createBoardAdapter(
+  manifest: FactoryManifest, deps: BoardAdapterDeps
+): BoardAdapter & Partial<Pick<ExternalBoardAdapter, "hasSyncedCard">> {
+  switch (manifest.board.adapter) {
+    case "builtin": return createBuiltinBoardAdapter(deps.store);
+    case "github-issues": return createGithubIssuesBoardAdapter(deps.store, deps.github);
+    case "trello": return createTrelloBoardAdapter(deps.store, deps);
+    case "asana": return createAsanaBoardAdapter(deps.store, deps);
+  }
+}

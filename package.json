@@ -1,0 +1,35 @@
+{
+  "name": "infinite-arms-core",
+  "version": "0.1.0",
+  "description": "Infinite arms. One sign-off. Open-source software factory with pluggable boards (built-in Kanban, GitHub Issues, Trello, Asana) and human-gated Draft PRs.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kamtS/infinite-arms-core.git"
+  },
+  "homepage": "https://danjohnson.au/tools/infinite-arms/",
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c magenta,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
+    "dev:demo": "FACTORY_MODE=demo concurrently -k -n api,web -c magenta,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
+    "dev:headless": "INFINITE_ARMS_UI=off npm run dev -w server",
+    "build": "npm run build -w shared && npm run build -w server && npm run build -w web",
+    "typecheck": "npm run build -w shared && tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p server/tsconfig.json && tsc --noEmit -p web/tsconfig.json",
+    "test": "vitest run",
+    "check:public": "node scripts/check-public-clean.mjs",
+    "check": "npm run typecheck && npm test && npm run build && npm run check:public",
+    "infinite-arms": "tsx server/src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "concurrently": "^9.1.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

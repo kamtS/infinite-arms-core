@@ -1,0 +1,275 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildDefaultManifest, type ProviderHealth, type Run } from "@infinite-arms/shared";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadManifests } from "../../server/src/config-loader.js";
+import type { Orchestrator, ProviderRegistry } from "../../server/src/contracts.js";
+import { createDigest } from "../../server/src/digest/render.js";
+import { createGithub } from "../../server/src/github/gateway.js";
+import { createHttp } from "../../server/src/http/app.js";
+import { resolveBindPolicy } from "../../server/src/http/loopback.js";
+import { endAllRunStreams } from "../../server/src/http/runs.js";
+import { createStore } from "../../server/src/store/db.js";
+
+const manifest = buildDefaultManifest({
+  slug: "work", name: "Work", repo: "test/work", checkout: "/tmp/work", defaultBranch: "main"
+});
+const TOKEN = "remote-test-token-0123456789abcdef";
+const createBody = { kind: "bug", title: "Broken checkout", body: "Checkout errors on reload." };
+const demoHealth: ProviderHealth = {
+  id: "demo", label: "Demo", kind: "demo", state: "ready", detail: "Ready",
+  authMode: "demo", supportsWrite: true, readOnlyEnforced: true
+};
+const providers: ProviderRegistry = {
+  discover: () => [demoHealth],
+  getHealth: () => demoHealth,
+  run: async (ctx) => ({ ok: true, output: "demo", exitCode: 0, provider: ctx.provider, model: null, authMode: "demo" })
+};
+
+let store: ReturnType<typeof createStore>;
+let configsDir: string;
+let client: ReturnType<typeof request>;
+
+function fakeOrchestrator(): Orchestrator {
+  const database = store;
+  let runs = 0;
+  return {
+    startRun: async (cardId, options) => {
+      const card = database.getCard(cardId)!;
+      const run: Run = {
+        id: runs++ === 0 ? "run" : `run-${runs}`, cardId, productSlug: card.productSlug, mode: options?.mode ?? "full",
+        dryRun: options?.dryRun ?? false, status: "planning", route: card.route, branch: "factory/demo",
+        worktree: "/tmp/worktree", baseSha: "base", headSha: null, prUrl: null,
+        verdict: null, error: null, startedAt: null, finishedAt: null, createdAt: new Date().toISOString()
+      };
+      database.createRun(run);
+      database.appendRunEvent(run.id, "phase", { status: run.status });
+      return run;
+    },
+    cancelRun: (id) => Boolean(database.updateRun(id, { status: "failed", error: "Cancelled." })),
+    getRunArtifacts: () => ({ plan: true, diff: false, verification: false, verdict: false, pr_preview: false }),
+    readArtifact: (_id, name) => name === "plan" ? "# Plan" : null,
+    subscribe: () => () => {}
+  };
+}
+
+function makeApp(options: Partial<Parameters<typeof createHttp>[0]> = {}) {
+  const github = createGithub(store, { mode: "demo" });
+  const digest = createDigest(store, { env: {} });
+  return createHttp({ store, github, digest, providers, orchestrator: fakeOrchestrator(), configsDir, ...options });
+}
+
+beforeEach(() => {
+  store = createStore(":memory:");
+  store.upsertProduct(manifest);
+  configsDir = mkdtempSync(join(tmpdir(), "infinite-arms-http-"));
+  client = request(makeApp());
+});
+
+afterEach(() => {
+  store.close();
+  rmSync(configsDir, { recursive: true, force: true });
+});
+
+describe("Infinite Arms API", () => {
+  it("accepts loopback Hosts and rejects a non-loopback Host or origin", async () => {
+    for (const host of ["127.0.0.1:4317", "localhost", "[::1]:4317"]) {
+      await client.get("/api/health").set("Host", host).expect(200, { ok: true, mode: "demo" });
+    }
+    await client.get("/api/health").set("Host", "evil.test").expect(403).expect(({ body }) => {
+      expect(body).toMatchObject({ code: "loopback_only", status: 403 });
+    });
+    await client.post("/api/products/work/sync").set("Origin", "https://cross-site.test").expect(403);
+  });
+
+  it("replays the original created card and rejects a changed request with the same key", async () => {
+    const send = (body: object) => client.post("/api/products/work/cards").set("Idempotency-Key", "same").send(body);
+    const first = await send(createBody).expect(201);
+    const second = await send({ title: createBody.title, body: createBody.body, kind: "bug" }).expect(201);
+    expect(first.body.card.id).toBeDefined();
+    expect(second.body).toEqual(first.body);
+    const conflict = await send({ ...createBody, title: "A different title" }).expect(409);
+    expect(conflict.body.code).toBe("idempotency_conflict");
+    expect(store.listCards("work")).toHaveLength(1);
+    await client.post("/api/products/work/cards").send(createBody).expect(400);
+  });
+
+  it("wraps a product and persists board changes and filtering", async () => {
+    const wrapped = { ...manifest.product, name: "Second product", slug: "second" };
+    await client.post("/api/products").send(wrapped).expect(201);
+    const boardRequest = { name: "Mobile", filter: { any: [{ pathPrefix: "mobile/" }] } };
+    await client.post("/api/products/second/boards").send(boardRequest).expect(201);
+    await client.post("/api/products/second/boards").send(boardRequest).expect(201);
+    const response = await client.patch("/api/products/second/boards/mobile").send({ name: "Mobile fixes" }).expect(200);
+    expect(response.body.board.name).toBe("Mobile fixes");
+    expect(loadManifests(configsDir)[0]?.boards.map(({ id }) => id)).toEqual(["global", "mobile", "mobile-2"]);
+    await client.post("/api/products/second/cards").set("Idempotency-Key", "board-card")
+      .send({ ...createBody, paths: ["mobile/screen.ts"] }).expect(201);
+    const filtered = await client.get("/api/products/second/cards?board=mobile").expect(200);
+    expect(filtered.body.cards).toHaveLength(1);
+    await client.delete("/api/products/second/boards/global").expect(409);
+    await client.delete("/api/products/second/boards/mobile").expect(204);
+    expect(loadManifests(configsDir)[0]?.boards.map(({ id }) => id)).toEqual(["global", "mobile-2"]);
+  });
+
+  it("rejects same-vendor routes, tracks activity, and blocks route changes during active runs", async () => {
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "run-card").send(createBody).expect(201);
+    const id = created.body.card.id;
+    await client.patch(`/api/cards/${id}`).send({
+      route: { ...manifest.route, reviewer: { provider: "openai", model: null } }
+    }).expect(400);
+    await client.post(`/api/cards/${id}/runs`).send({ mode: "plan" }).expect(201);
+    store.updateCard(id, { planApproval: "pending" }); // a finished plan run leaves the card pending
+    await client.patch(`/api/cards/${id}`).send({ column: "ready", planApproval: "approved" }).expect(200);
+    expect(store.listActivity("work", "2000-01-01").map(({ kind }) => kind)).toEqual([
+      "plan_approved", "column_change", "card_created"
+    ]);
+    await client.patch(`/api/cards/${id}`).send({
+      route: { ...manifest.route, reviewer: { provider: "cursor", model: null } }
+    }).expect(409).expect(({ body }) => expect(body.code).toBe("run_in_progress"));
+    await client.get("/api/runs/run/artifacts/plan").expect(200, "# Plan");
+    await client.post("/api/runs/run/cancel").expect(200).expect(({ body }) => expect(body.run.status).toBe("failed"));
+  });
+
+  it("refuses plan approval without a fresh Plan Card and resets it when the request text changes", async () => {
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "approve").send(createBody).expect(201);
+    const id = created.body.card.id;
+    const approve = () => client.patch(`/api/cards/${id}`).send({ planApproval: "approved" });
+
+    // No plan run yet.
+    await approve().expect(409).expect(({ body }) => {
+      expect(body).toMatchObject({ code: "plan_required", error: "Generate a Plan Card before approving this card." });
+    });
+    // Clients cannot fake a pending plan.
+    await client.patch(`/api/cards/${id}`).send({ planApproval: "pending" }).expect(400);
+    // Pending without any run that wrote a plan is still refused.
+    store.updateCard(id, { planApproval: "pending" });
+    await approve().expect(409);
+
+    await client.post(`/api/cards/${id}/runs`).send({ mode: "plan" }).expect(201);
+    store.updateRun("run", { status: "planned" });
+    await approve().expect(200).expect(({ body }) => expect(body.card.planApproval).toBe("approved"));
+
+    // Editing the title or body invalidates the approval.
+    await client.patch(`/api/cards/${id}`).send({ body: "Checkout errors on reload and on back." }).expect(200)
+      .expect(({ body }) => expect(body.card.planApproval).toBe("none"));
+    await approve().expect(409);
+    // An edit plus an approval in one request is refused too.
+    store.updateCard(id, { planApproval: "pending" });
+    await client.patch(`/api/cards/${id}`).send({ title: "New title", planApproval: "approved" }).expect(409);
+    expect(store.getCard(id)).toMatchObject({ title: createBody.title, planApproval: "pending" });
+    // Re-sending the same text is not an edit.
+    await client.patch(`/api/cards/${id}`).send({ title: createBody.title }).expect(200)
+      .expect(({ body }) => expect(body.card.planApproval).toBe("pending"));
+  });
+
+  it("lists the board adapter and syncs through it", async () => {
+    await client.get("/api/products").expect(200).expect(({ body }) => {
+      expect(body.products).toEqual([expect.objectContaining({ slug: "work", boardAdapter: "github-issues", mode: "demo" })]);
+    });
+    await client.post("/api/products/work/sync").expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ source: "demo", imported: 0 });
+    });
+
+    const builtin = structuredClone(manifest);
+    builtin.product.slug = "local";
+    builtin.board.adapter = "builtin";
+    store.upsertProduct(builtin);
+    await client.post("/api/products/local/sync").expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ source: "builtin", imported: 0, updated: 0 });
+    });
+
+    const calls: string[] = [];
+    const custom = request(makeApp({
+      boardAdapterFor: (m) => ({
+        kind: "trello",
+        syncCards: async () => { calls.push(m.product.slug); throw new Error("Trello request failed (HTTP 500)."); },
+        postPlanCard: async () => {}, checkApproval: async () => ({ approved: false, approver: null, reason: "" }),
+        moveCard: async () => {}, postResult: async () => {}
+      })
+    }));
+    await custom.post("/api/products/work/sync").expect(503).expect(({ body }) => {
+      expect(body).toMatchObject({ code: "board_unavailable" });
+      expect(body.error).toContain("trello");
+    });
+    expect(calls).toEqual(["work"]);
+  });
+
+  it("requires a bearer token on every /api route but health when remote access is enabled", async () => {
+    const remote = request(makeApp({ remote: { token: TOKEN } }));
+    await remote.get("/api/health").set("Host", "factory.example.test").expect(200);
+    await remote.get("/api/products").set("Host", "factory.example.test").expect(401)
+      .expect("WWW-Authenticate", /Bearer/)
+      .expect(({ body }) => expect(body).toMatchObject({ code: "unauthorized" }));
+    await remote.get("/api/products").set("Authorization", `Bearer ${TOKEN.slice(0, -1)}x`).expect(401);
+    await remote.get("/api/products").set("Authorization", `Bearer ${TOKEN}extra`).expect(401);
+    await remote.get("/api/products").set("Authorization", "Basic abc").expect(401);
+    await remote.get("/api/products").set("Host", "factory.example.test").set("Authorization", `Bearer ${TOKEN}`).expect(200);
+    await remote.post("/api/products/work/sync").set("Host", "factory.example.test")
+      .set("Origin", "https://cross-site.test").set("Authorization", `Bearer ${TOKEN}`).expect(403);
+    await remote.post("/api/products/work/sync").set("Host", "factory.example.test")
+      .set("Origin", "http://factory.example.test").set("Authorization", `Bearer ${TOKEN}`).expect(200);
+    // Loopback-only mode ignores tokens and still rejects foreign hosts.
+    await client.get("/api/products").set("Host", "factory.example.test").set("Authorization", `Bearer ${TOKEN}`).expect(403);
+  });
+
+  it("refuses a non-loopback bind unless remote access and a long token are both set", () => {
+    expect(resolveBindPolicy("127.0.0.1", {})).toEqual({ ok: true, remote: null });
+    expect(resolveBindPolicy("::1", {})).toEqual({ ok: true, remote: null });
+    expect(resolveBindPolicy("0.0.0.0", {})).toMatchObject({ ok: false });
+    expect(resolveBindPolicy("0.0.0.0", { INFINITE_ARMS_API_TOKEN: TOKEN })).toMatchObject({ ok: false });
+    expect(resolveBindPolicy("0.0.0.0", { INFINITE_ARMS_ALLOW_REMOTE: "1", INFINITE_ARMS_API_TOKEN: "short" }))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("24") });
+    expect(resolveBindPolicy("0.0.0.0", { INFINITE_ARMS_ALLOW_REMOTE: "1", INFINITE_ARMS_API_TOKEN: TOKEN }))
+      .toEqual({ ok: true, remote: { token: TOKEN } });
+  });
+
+  it("serves no UI assets in headless mode", async () => {
+    const webDist = mkdtempSync(join(tmpdir(), "infinite-arms-web-"));
+    try {
+      writeFileSync(join(webDist, "index.html"), "<!doctype html><title>UI</title>");
+      await request(makeApp({ webDist })).get("/").set("Host", "127.0.0.1").expect(200, /UI/);
+      await request(makeApp({ webDist, serveUi: false })).get("/").set("Host", "127.0.0.1").expect(404);
+      await request(makeApp({ webDist, serveUi: false })).get("/api/health").expect(200);
+    } finally {
+      rmSync(webDist, { recursive: true, force: true });
+    }
+  });
+
+  it("ends open run streams on shutdown", async () => {
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "stream").send(createBody).expect(201);
+    await client.post(`/api/cards/${created.body.card.id}/runs`).expect(201);
+    const pending = client.get("/api/runs/run/events").expect(200);
+    const response = pending.then((res) => res);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(endAllRunStreams()).toBeGreaterThanOrEqual(1);
+    expect((await response).text).toContain("event: phase");
+  });
+
+  it("opens one demo issue per card and serves digest previews or an explicit off error", async () => {
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "publish").send(createBody).expect(201);
+    const path = `/api/cards/${created.body.card.id}/publish`;
+    const [first, replay] = await Promise.all([client.post(path).expect(200), client.post(path).expect(200)]);
+    expect(first.body.card.issue).toMatchObject({ state: "open" });
+    expect(first.body.card.issue).toEqual(replay.body.card.issue);
+    expect(store.listActivity("work", "2000-01-01").filter(({ kind }) => kind === "issue_published")).toHaveLength(1);
+    await client.get("/api/products/work/digest/preview?cadence=weekly").expect(200);
+    await client.post("/api/products/work/digest/send").send({ cadence: "weekly" }).expect(409)
+      .expect(({ body }) => expect(body.code).toBe("mail_not_configured"));
+  });
+
+  it("replays only events after Last-Event-ID, redacts log text, and ends on done", async () => {
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "sse").send(createBody).expect(201);
+    await client.post(`/api/cards/${created.body.card.id}/runs`).expect(201);
+    store.appendRunEvent("run", "log", { stream: "stdout", text: "\u001b[31msk-example123456\u001b[0m" });
+    store.appendRunEvent("run", "done", { status: "planned" });
+    const stream = await client.get("/api/runs/run/events").set("Last-Event-ID", "1").expect(200)
+      .expect("Content-Type", /text\/event-stream/);
+    expect(stream.text).toBe(
+      'id: 2\nevent: log\ndata: {"stream":"stdout","text":"[redacted]"}\n\nid: 3\nevent: done\ndata: {"status":"planned"}\n\n'
+    );
+    await client.get("/api/runs/run/events").set("Last-Event-ID", "3").expect(200, "");
+  });
+});

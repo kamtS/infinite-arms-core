@@ -1,0 +1,326 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname } from "node:path";
+import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
+import { cardMatchesBoard, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
+import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord } from "../contracts.js";
+import { cleanEventData } from "./redact.js";
+import { schema } from "./schema.js";
+
+// Vite 5 strips the node: prefix from built-ins that require it.
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+
+type Row = Record<string, SQLOutputValue>;
+type SqliteStore = FactoryStore & {
+  transaction<T>(write: () => T): T;
+  recordLabelCreate(productSlug: string, label: string): void;
+};
+
+const now = () => new Date().toISOString();
+const active = "'queued', 'planning', 'building', 'verifying', 'reviewing'";
+const productSelect = `SELECT p.manifest_json, s.updated_after
+  FROM products p LEFT JOIN sync_state s ON s.product_slug = p.slug`;
+
+function boardFromRow(row: Row): BoardDef {
+  return {
+    id: row.id as string, name: row.name as string,
+    ...(row.builtin ? { builtin: true } : {}),
+    filter: JSON.parse(row.filter_json as string), verify: JSON.parse(row.verify_json as string)
+  };
+}
+
+function cardFromRow(row: Row): Card {
+  return {
+    id: row.id as string, productSlug: row.product_slug as string, boardId: row.board_id as string,
+    column: row.column as Card["column"], priority: row.priority as Card["priority"],
+    kind: row.kind as Card["kind"], title: row.title as string, body: row.body as string,
+    paths: JSON.parse(row.paths_json as string),
+    issue: row.issue_json === null ? null : JSON.parse(row.issue_json as string),
+    route: JSON.parse(row.route_json as string), planApproval: row.plan_approval as Card["planApproval"],
+    prUrl: row.pr_url as Card["prUrl"], labelSync: row.label_sync as Card["labelSync"],
+    latestRunStatus: row.latest_run_status as Card["latestRunStatus"],
+    latestVerdict: row.latest_verdict as Card["latestVerdict"], latestError: row.latest_error as Card["latestError"],
+    createdAt: row.created_at as string, updatedAt: row.updated_at as string
+  };
+}
+
+function runFromRow(row: Row): Run {
+  return {
+    id: row.id as string, cardId: row.card_id as string, productSlug: row.product_slug as string,
+    mode: row.mode as Run["mode"], dryRun: Boolean(row.dry_run), status: row.status as Run["status"],
+    route: JSON.parse(row.route_json as string), branch: row.branch as string, worktree: row.worktree as string,
+    baseSha: row.base_sha as string, headSha: row.head_sha as Run["headSha"], prUrl: row.pr_url as Run["prUrl"],
+    verdict: row.verdict as Run["verdict"], error: row.error as Run["error"], startedAt: row.started_at as Run["startedAt"],
+    finishedAt: row.finished_at as Run["finishedAt"], createdAt: row.created_at as string
+  };
+}
+
+function eventFromRow(row: Row): RunEventRecord {
+  return {
+    runId: row.run_id as string, seq: row.seq as number, event: row.event as RunEventRecord["event"],
+    data: JSON.parse(row.data_json as string), createdAt: row.created_at as string
+  };
+}
+
+function productFromRow(row: Row): { manifest: FactoryManifest; lastSyncedAt: string | null } {
+  return { manifest: JSON.parse(row.manifest_json as string), lastSyncedAt: row.updated_after as string | null };
+}
+
+export function createStore(filename = "data/factory.sqlite"): SqliteStore {
+  if (filename !== ":memory:") mkdirSync(dirname(filename), { recursive: true });
+  const db = new DatabaseSync(filename);
+  db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000");
+  if (filename !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+  db.exec(schema);
+
+  function transaction<T>(write: () => T): T {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function getBoard(slug: string, id: string): BoardDef | null {
+    const row = db.prepare("SELECT * FROM boards WHERE product_slug = ? AND id = ?").get(slug, id);
+    return row ? boardFromRow(row) : null;
+  }
+
+  function putBoard(slug: string, board: BoardDef): void {
+    db.prepare(`INSERT INTO boards (product_slug, id, name, builtin, filter_json, verify_json)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(product_slug, id) DO UPDATE SET name = excluded.name,
+      builtin = excluded.builtin, filter_json = excluded.filter_json, verify_json = excluded.verify_json`).run(
+      slug, board.id, board.name, Number(!!board.builtin), JSON.stringify(board.filter), JSON.stringify(board.verify)
+    );
+  }
+
+  function removeBoard(slug: string, id: string): void {
+    db.prepare("UPDATE cards SET board_id = 'global', updated_at = ? WHERE product_slug = ? AND board_id = ?")
+      .run(now(), slug, id);
+    db.prepare("DELETE FROM boards WHERE product_slug = ? AND id = ?").run(slug, id);
+  }
+
+  function writeManifest(manifest: FactoryManifest): void {
+    db.prepare(`INSERT INTO products (slug, manifest_json, loaded_at) VALUES (?, ?, ?)
+      ON CONFLICT(slug) DO UPDATE SET manifest_json = excluded.manifest_json, loaded_at = excluded.loaded_at`)
+      .run(manifest.product.slug, JSON.stringify(manifest), now());
+  }
+
+  function getProduct(slug: string) {
+    const row = db.prepare(`${productSelect} WHERE p.slug = ?`).get(slug);
+    return row ? productFromRow(row) : null;
+  }
+
+  function needProduct(slug: string): FactoryManifest {
+    const product = getProduct(slug);
+    if (!product) throw new Error("Unknown product");
+    return product.manifest;
+  }
+
+  function listCards(slug: string, id?: string): Card[] {
+    const cards = db.prepare("SELECT * FROM cards WHERE product_slug = ? ORDER BY created_at DESC, rowid DESC")
+      .all(slug).map(cardFromRow);
+    if (!id || id === "global") return cards;
+    const board = getBoard(slug, id);
+    return board ? cards.filter((card) => cardMatchesBoard(card, board)) : [];
+  }
+
+  return {
+    close: () => db.close(),
+    transaction,
+    upsertProduct(manifest) {
+      transaction(() => {
+        writeManifest(manifest);
+        const slug = manifest.product.slug;
+        for (const board of manifest.boards) putBoard(slug, board);
+        const retained = new Set(manifest.boards.map(({ id }) => id));
+        const existing = db.prepare("SELECT id FROM boards WHERE product_slug = ?").all(slug);
+        for (const { id } of existing) {
+          if (!retained.has(id as string)) removeBoard(slug, id as string);
+        }
+      });
+    },
+    listProducts: () => db.prepare(`${productSelect} ORDER BY p.slug`).all().map(productFromRow),
+    getProduct,
+    setLastSynced(slug, syncedAt) {
+      db.prepare(`INSERT INTO sync_state VALUES (?, ?)
+        ON CONFLICT(product_slug) DO UPDATE SET updated_after = excluded.updated_after
+        WHERE excluded.updated_after >= sync_state.updated_after`).run(slug, syncedAt);
+    },
+    listBoards(slug) {
+      const product = getProduct(slug);
+      if (!product) return [];
+      const cards = listCards(slug);
+      return product.manifest.boards.map((board): BoardWithCounts => {
+        const counts = { intake: 0, ready: 0, building: 0, in_review: 0, done: 0 };
+        let total = 0;
+        for (const card of cards) {
+          if (!cardMatchesBoard(card, board)) continue;
+          counts[card.column]++;
+          total++;
+        }
+        return { ...board, counts, total };
+      });
+    },
+    getBoard,
+    createBoard(slug, board) {
+      return transaction(() => {
+        const manifest = needProduct(slug);
+        if (getBoard(slug, board.id)) throw new Error("Board already exists");
+        putBoard(slug, board);
+        writeManifest({ ...manifest, boards: [...manifest.boards, board] });
+        return board;
+      });
+    },
+    updateBoard(slug, id, patch) {
+      return transaction(() => {
+        const current = getBoard(slug, id);
+        if (!current) return null;
+        const manifest = needProduct(slug);
+        const board = { ...current, ...patch };
+        putBoard(slug, board);
+        writeManifest({ ...manifest, boards: manifest.boards.map((existing) => existing.id === id ? board : existing) });
+        return board;
+      });
+    },
+    deleteBoard(slug, id) {
+      return transaction(() => {
+        const board = getBoard(slug, id);
+        if (!board || board.builtin || id === "global") return false;
+        const manifest = needProduct(slug);
+        removeBoard(slug, id);
+        writeManifest({ ...manifest, boards: manifest.boards.filter((item) => item.id !== id) });
+        return true;
+      });
+    },
+    listCards,
+    getCard(id) {
+      const row = db.prepare("SELECT * FROM cards WHERE id = ?").get(id);
+      return row ? cardFromRow(row) : null;
+    },
+    findCardByIssueNumber(slug, number) {
+      const row = db.prepare(`SELECT * FROM cards WHERE product_slug = ? AND issue_json IS NOT NULL
+        AND json_extract(issue_json, '$.number') = ?`).get(slug, number);
+      return row ? cardFromRow(row) : null;
+    },
+    createCard(input) {
+      const timestamp = now();
+      const row = db.prepare(`INSERT INTO cards
+        (id, product_slug, board_id, "column", priority, kind, title, body, paths_json, issue_json,
+          route_json, label_sync, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
+        input.id, input.productSlug, input.boardId, input.column, input.priority, input.kind,
+        input.title, input.body, JSON.stringify(input.paths), input.issue && JSON.stringify(input.issue),
+        JSON.stringify(input.route), input.labelSync, timestamp, timestamp
+      )!;
+      return cardFromRow(row);
+    },
+    updateCard(id, patch) {
+      return updateRow("cards", id, patch, {
+        boardId: "board_id", column: '"column"', priority: "priority", kind: "kind", title: "title", body: "body",
+        paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", prUrl: "pr_url",
+        labelSync: "label_sync", latestRunStatus: "latest_run_status", latestVerdict: "latest_verdict",
+        latestError: "latest_error", updatedAt: "updated_at"
+      }, cardFromRow, { updatedAt: now() });
+    },
+    countOpenPrCards(slug) {
+      const row = db.prepare(`SELECT COUNT(*) AS total FROM cards c WHERE c.product_slug = ?
+        AND c."column" IN ('building', 'in_review')
+        AND (c.pr_url IS NOT NULL OR COALESCE((
+          SELECT r.status FROM runs r WHERE r.card_id = c.id ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1
+        ), c.latest_run_status) = 'pr_ready')`).get(slug);
+      return Number(row?.total ?? 0);
+    },
+    listRunsForCard(id, limit = 20) {
+      return db.prepare("SELECT * FROM runs WHERE card_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+        .all(id, limit).map(runFromRow);
+    },
+    getRun(id) {
+      const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(id);
+      return row ? runFromRow(row) : null;
+    },
+    getActiveRunForCard(id) {
+      const row = db.prepare(`SELECT * FROM runs WHERE card_id = ? AND status IN (${active})`).get(id);
+      return row ? runFromRow(row) : null;
+    },
+    createRun(run) {
+      const row = db.prepare(`INSERT INTO runs
+        (id, card_id, product_slug, mode, dry_run, status, route_json, branch, worktree, base_sha, head_sha,
+          pr_url, verdict, error, started_at, finished_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
+        run.id, run.cardId, run.productSlug, run.mode, Number(run.dryRun), run.status, JSON.stringify(run.route),
+        run.branch, run.worktree, run.baseSha, run.headSha, run.prUrl, run.verdict, run.error,
+        run.startedAt, run.finishedAt, run.createdAt
+      )!;
+      return runFromRow(row);
+    },
+    updateRun(id, patch) {
+      return updateRow("runs", id, patch, {
+        status: "status", headSha: "head_sha", prUrl: "pr_url", verdict: "verdict",
+        error: "error", startedAt: "started_at", finishedAt: "finished_at"
+      }, runFromRow);
+    },
+    appendRunEvent(runId, event, data) {
+      const row = db.prepare(`INSERT INTO run_events (run_id, seq, event, data_json, created_at)
+        VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?, ?, ?) RETURNING *`)
+        .get(runId, runId, event, JSON.stringify(cleanEventData(event, data)), now())!;
+      return eventFromRow(row);
+    },
+    listRunEvents(runId, afterSeq = 0) {
+      return db.prepare("SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq")
+        .all(runId, afterSeq).map(eventFromRow);
+    },
+    recordActivity(entry) {
+      const record: ActivityRecord = { ...entry, id: randomUUID(), createdAt: now() };
+      db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?)")
+        .run(record.id, record.productSlug, record.cardId, JSON.stringify(entry), record.createdAt);
+      return record;
+    },
+    listActivity(slug, sinceIso) {
+      return db.prepare("SELECT * FROM activity WHERE product_slug = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC")
+        .all(slug, sinceIso).map((row) => ({ ...JSON.parse(row.entry_json as string), id: row.id, createdAt: row.created_at }));
+    },
+    recordOutbox(entry) {
+      const record: OutboxRecord = { ...entry, id: randomUUID(), createdAt: now() };
+      db.prepare("INSERT INTO outbox VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(record.id, record.productSlug, record.cadence, record.status, record.detail, record.markdown, record.createdAt);
+      return record;
+    },
+    listOutbox(slug, limit = 20) {
+      return db.prepare("SELECT *, product_slug AS productSlug, created_at AS createdAt FROM outbox WHERE product_slug = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+        .all(slug, limit).map(({ product_slug, created_at, ...record }) => record as unknown as OutboxRecord);
+    },
+    getIdempotency(key) {
+      const row = db.prepare("SELECT request_hash, response_json FROM idempotency WHERE key = ?").get(key);
+      return row ? { requestHash: row.request_hash as string, responseJson: row.response_json as string } : null;
+    },
+    saveIdempotency(key, hash, response) {
+      db.prepare("INSERT INTO idempotency VALUES (?, ?, ?, ?)").run(key, hash, response, now());
+    },
+    recordLabelCreate(slug, label) {
+      db.prepare("INSERT OR IGNORE INTO label_creates VALUES (?, ?, ?)").run(slug, label, now());
+    }
+  };
+
+  function updateRow<T>(
+    table: "cards" | "runs", id: string, patch: object, columns: Record<string, string>,
+    fromRow: (row: Row) => T, extra: object = {}
+  ): T | null {
+    const entries = Object.entries({ ...patch, ...extra }).filter(([key, value]) =>
+      Object.hasOwn(columns, key) && value !== undefined
+    );
+    const assignments = entries.map(([key]) => `${columns[key]} = ?`).join(", ");
+    const values = entries.map(([key, value]): SQLInputValue =>
+      columns[key]?.endsWith("_json") && value !== null ? JSON.stringify(value) : value as SQLInputValue
+    );
+    const row = assignments
+      ? db.prepare(`UPDATE ${table} SET ${assignments} WHERE id = ? RETURNING *`).get(...values, id)
+      : db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+    return row ? fromRow(row) : null;
+  }
+}

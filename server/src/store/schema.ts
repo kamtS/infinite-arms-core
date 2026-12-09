@@ -1,0 +1,108 @@
+export const schema = `
+CREATE TABLE IF NOT EXISTS products (
+  slug TEXT PRIMARY KEY,
+  manifest_json TEXT NOT NULL,
+  loaded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS boards (
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  builtin INTEGER NOT NULL,
+  filter_json TEXT NOT NULL,
+  verify_json TEXT NOT NULL,
+  PRIMARY KEY (product_slug, id)
+);
+CREATE TABLE IF NOT EXISTS cards (
+  id TEXT PRIMARY KEY,
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  board_id TEXT NOT NULL,
+  "column" TEXT NOT NULL CHECK ("column" IN ('intake', 'ready', 'building', 'in_review', 'done')),
+  priority TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  paths_json TEXT NOT NULL,
+  issue_json TEXT,
+  route_json TEXT NOT NULL,
+  plan_approval TEXT NOT NULL DEFAULT 'none',
+  pr_url TEXT,
+  label_sync TEXT NOT NULL,
+  latest_run_status TEXT,
+  latest_verdict TEXT,
+  latest_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (product_slug, board_id) REFERENCES boards(product_slug, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cards_by_issue
+  ON cards (product_slug, json_extract(issue_json, '$.number')) WHERE issue_json IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  card_id TEXT NOT NULL REFERENCES cards(id),
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  mode TEXT NOT NULL,
+  dry_run INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'planning', 'planned', 'building', 'verifying', 'reviewing', 'pr_ready', 'failed', 'blocked'
+  )),
+  route_json TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  worktree TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  head_sha TEXT,
+  pr_url TEXT,
+  verdict TEXT,
+  error TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active ON runs (card_id)
+  WHERE status IN ('queued', 'planning', 'building', 'verifying', 'reviewing');
+CREATE TABLE IF NOT EXISTS run_events (
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  seq INTEGER NOT NULL,
+  event TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS activity (
+  id TEXT PRIMARY KEY,
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  card_id TEXT NOT NULL REFERENCES cards(id),
+  entry_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_by_product ON activity (product_slug, created_at DESC);
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  cadence TEXT NOT NULL,
+  status TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_by_product ON outbox (product_slug, created_at DESC);
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT PRIMARY KEY,
+  request_hash TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+  product_slug TEXT PRIMARY KEY REFERENCES products(slug),
+  updated_after TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS label_creates (
+  product_slug TEXT NOT NULL REFERENCES products(slug),
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (product_slug, label)
+);
+PRAGMA user_version = 1;
+`;

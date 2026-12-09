@@ -1,0 +1,40 @@
+services:
+  infinite-arms:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: infinite-arms-core:local
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Loopback-only by default. Never publish 0.0.0.0:4317 directly to the public internet.
+    ports:
+      - "127.0.0.1:4317:4317"
+    volumes:
+      - ./data:/app/data
+      - ./configs:/app/configs:ro
+    environment:
+      NODE_ENV: production
+      # Bind 0.0.0.0 inside the container namespace so Docker can forward host 127.0.0.1:4317.
+      # When binding non-loopback, also set INFINITE_ARMS_ALLOW_REMOTE=1 and INFINITE_ARMS_API_TOKEN.
+      HOST: "${HOST:-0.0.0.0}"
+      PORT: "4317"
+      FACTORY_MODE: "${FACTORY_MODE:-live}"
+      # Set INFINITE_ARMS_UI=off to run headless with Trello, Asana, or GitHub Issues.
+      INFINITE_ARMS_UI: "${INFINITE_ARMS_UI:-on}"
+      INFINITE_ARMS_ALLOW_REMOTE: "${INFINITE_ARMS_ALLOW_REMOTE:-}"
+      INFINITE_ARMS_API_TOKEN: "${INFINITE_ARMS_API_TOKEN:-}"
+      # Optional board adapter credentials
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      TRELLO_API_KEY: "${TRELLO_API_KEY:-}"
+      TRELLO_API_TOKEN: "${TRELLO_API_TOKEN:-}"
+      ASANA_ACCESS_TOKEN: "${ASANA_ACCESS_TOKEN:-}"
+      # Optional API-key planning/critique slots
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      TOOTHFAIRY_API_KEY: "${TOOTHFAIRY_API_KEY:-}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      # Optional Resend email digests
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      MAIL_FROM: "${MAIL_FROM:-}"
+      FACTORY_DIGEST_TO: "${FACTORY_DIGEST_TO:-}"

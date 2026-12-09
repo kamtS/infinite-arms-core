@@ -1,0 +1,85 @@
+{
+  "schema": "factory.config/v1",
+  "product": {
+    "slug": "acme-storefront",
+    "name": "Acme Storefront",
+    "repo": "acme-org/acme-storefront",
+    "checkout": "/path/to/local/acme-storefront",
+    "defaultBranch": "main"
+  },
+  "board": {
+    "adapter": "github-issues",
+    "externalId": null,
+    "columnMap": {
+      "intake": "Intake",
+      "ready": "Ready",
+      "building": "Building",
+      "in_review": "In review",
+      "done": "Done"
+    },
+    "approvers": ["founder-handle"],
+    "pollIntervalSeconds": 60,
+    "autoPlanIntake": false
+  },
+  "github": {
+    "labelPolicy": "read-only",
+    "managedPrefix": "sf",
+    "labelMap": {
+      "column": { "intake": null, "ready": null, "building": null, "in_review": null, "done": null },
+      "kind": { "bug": null, "feature": null, "chore": null },
+      "priority": { "none": null, "low": null, "medium": null, "high": null }
+    },
+    "bodyMarkerPrefix": "factory:card="
+  },
+  "rules": {
+    "maxOpenPrs": 2,
+    "requirePlanApproval": true,
+    "protected": [
+      { "glob": "**/.env", "action": "deny", "reason": "Secrets stay out of commits." },
+      { "glob": "**/.env.*", "action": "deny", "reason": "Secrets stay out of commits.", "allow": ["**/.env.example"] },
+      { "glob": "src/billing/**", "action": "plan_only", "reason": "Billing changes require explicit owner sign-off." },
+      { "glob": "db/migrations/**", "action": "plan_only", "reason": "Migrations are forward-only and reviewed by a human." },
+      { "glob": "**/.github/workflows/**", "action": "deny", "reason": "CI workflow edits are out of automated scope." }
+    ],
+    "denyCommands": ["git push", "git push ", "rm -rf", "npm publish"],
+    "notes": [
+      "Run lint, typecheck, and unit tests before proposing any Draft PR.",
+      "Never push directly to main and never self-merge."
+    ]
+  },
+  "verify": [
+    {
+      "id": "app",
+      "when": ["src/**"],
+      "cwd": ".",
+      "commands": ["npm run lint", "npm run typecheck", "npm test"]
+    }
+  ],
+  "boards": [
+    {
+      "id": "global",
+      "name": "Global Board",
+      "builtin": true,
+      "filter": { "match": "all" },
+      "verify": ["app"]
+    },
+    {
+      "id": "checkout",
+      "name": "Checkout",
+      "filter": { "any": [{ "pathPrefix": "src/checkout/" }, { "titleIncludes": "checkout" }] },
+      "verify": ["app"]
+    }
+  ],
+  "route": {
+    "planner": { "provider": "claude", "model": null },
+    "builder": { "provider": "codex", "model": null },
+    "reviewer": { "provider": "tfcode", "model": null }
+  },
+  "digest": {
+    "cadences": ["daily", "weekly"],
+    "timezone": "Australia/Sydney",
+    "toEnv": "FACTORY_DIGEST_TO",
+    "fromEnv": "MAIL_FROM",
+    "replyToEnv": null
+  }
+}

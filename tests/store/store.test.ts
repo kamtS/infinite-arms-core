@@ -1,0 +1,111 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildDefaultManifest, type Run } from "@infinite-arms/shared";
+import { describe, expect, it } from "vitest";
+import { createStore } from "../../server/src/store/db.js";
+import { loadManifests, saveManifest } from "../../server/src/config-loader.js";
+
+const manifest = buildDefaultManifest({
+  slug: "work", name: "Work", repo: "test/work", checkout: "/tmp/work", defaultBranch: "main"
+});
+const cardInput = {
+  id: "one", productSlug: "work", boardId: "global", column: "intake", priority: "none",
+  kind: "bug", title: "One", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+} as const;
+const makeInput = () => ({ ...cardInput, paths: [] as string[] });
+const timestamp = new Date().toISOString();
+
+function run(input: Partial<Run> = {}): Run {
+  return {
+    id: "run-1", cardId: "one", productSlug: "work", mode: "full", dryRun: false,
+    status: "queued", route: manifest.route, branch: "factory/work-one", worktree: "/tmp/worktree",
+    baseSha: "base", headSha: null, prUrl: null, verdict: null, error: null, startedAt: null,
+    finishedAt: null, createdAt: timestamp, ...input
+  };
+}
+
+describe("SQLite store", () => {
+  it("persists cards, run events, sync state, and idempotency records across reopen", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-store-"));
+    const file = join(directory, "nested", "store.sqlite");
+    try {
+      const first = createStore(file);
+      first.upsertProduct(manifest);
+      first.createCard(makeInput());
+      first.setLastSynced("work", timestamp);
+      first.createRun(run());
+      first.appendRunEvent("run-1", "log", { text: "\u001b[31mghp_fakefakefake\u001b[0m" });
+      first.appendRunEvent("run-1", "phase", { status: "planning" });
+      first.saveIdempotency("key", "hash", '{"card":{"id":"one"}}');
+      first.close();
+
+      const second = createStore(file);
+      try {
+        expect(second.getProduct("work")?.lastSyncedAt).toBe(timestamp);
+        expect(second.getCard("one")?.title).toBe("One");
+        expect(second.listRunEvents("run-1").map((event) => event.seq)).toEqual([1, 2]);
+        expect(second.listRunEvents("run-1")[0]?.data.text).toBe("[redacted]");
+        expect(second.listRunEvents("run-1", 1)).toHaveLength(1);
+        expect(second.getIdempotency("key")?.requestHash).toBe("hash");
+      } finally {
+        second.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("filters via clauses and home board, and rehomes cards when a board is removed", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      store.createBoard("work", { id: "mobile", name: "Mobile", filter: { any: [{ pathPrefix: "mobile/" }] }, verify: [] });
+      store.createCard({ ...makeInput(), paths: ["mobile/screen.ts"] });
+      store.createCard({ ...makeInput(), id: "two", boardId: "mobile" });
+      store.createCard({ ...makeInput(), id: "three", kind: "chore" });
+      store.updateCard("two", { column: "ready" });
+      expect(store.listCards("work", "global")).toHaveLength(3);
+      expect(store.listCards("work", "mobile").map(({ id }) => id).sort()).toEqual(["one", "two"]);
+      expect(store.listBoards("work").find(({ id }) => id === "mobile")).toMatchObject({
+        counts: { intake: 1, ready: 1 }, total: 2
+      });
+      expect(store.deleteBoard("work", "global")).toBe(false);
+      expect(store.deleteBoard("work", "mobile")).toBe(true);
+      expect(store.getCard("two")?.boardId).toBe("global");
+      expect(store.listCards("work", "global")).toHaveLength(3);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("enforces one active run per card and counts PR-ready work in the WIP columns", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      store.createCard({ ...makeInput(), column: "in_review" });
+      store.createCard({ ...makeInput(), id: "two", column: "done" });
+      store.updateCard("two", { prUrl: "https://github.com/test/work/pull/2" });
+      store.createRun(run({ status: "verifying" }));
+      expect(store.getActiveRunForCard("one")?.id).toBe("run-1");
+      expect(() => store.createRun(run({ id: "run-2" }))).toThrow();
+      expect(store.countOpenPrCards("work")).toBe(0);
+      store.updateRun("run-1", { status: "pr_ready", finishedAt: timestamp });
+      expect(store.getActiveRunForCard("one")).toBeNull();
+      expect(store.countOpenPrCards("work")).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("loads validated manifests and atomically replaces the same slug", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-config-"));
+    try {
+      saveManifest(directory, manifest);
+      saveManifest(directory, { ...manifest, product: { ...manifest.product, name: "Updated" } });
+      expect(loadManifests(directory)).toMatchObject([{ product: { slug: "work", name: "Updated" } }]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,57 @@
+{
+  "schema": "factory.config/v1",
+  "product": {
+    "slug": "northstar-portal",
+    "name": "Northstar Portal",
+    "repo": "northstar-org/northstar-portal",
+    "checkout": "/path/to/local/northstar-portal",
+    "defaultBranch": "main"
+  },
+  "board": {
+    "adapter": "github-issues",
+    "externalId": null,
+    "columnMap": { "intake": "Intake", "ready": "Ready", "building": "Building", "in_review": "In review", "done": "Done" },
+    "approvers": ["portal-owner"],
+    "pollIntervalSeconds": 60,
+    "autoPlanIntake": false
+  },
+  "github": {
+    "labelPolicy": "sync-existing",
+    "managedPrefix": "sf",
+    "labelMap": {
+      "column": { "intake": "team:status:inbox", "ready": "team:status:planned", "building": "team:status:in_progress", "in_review": "team:status:in_review", "done": "team:status:done" },
+      "kind": { "bug": "team:kind:bug", "feature": "team:kind:idea", "chore": null },
+      "priority": { "none": null, "low": "team:priority:low", "medium": "team:priority:medium", "high": "team:priority:high" }
+    },
+    "bodyMarkerPrefix": "factory:card="
+  },
+  "rules": {
+    "maxOpenPrs": 1,
+    "requirePlanApproval": true,
+    "protected": [
+      { "glob": "**/.env", "action": "deny", "reason": "Secrets stay out of commits." },
+      { "glob": "**/.env.local", "action": "deny", "reason": "Local secrets stay out of commits." },
+      { "glob": "firebase.json", "action": "plan_only", "reason": "Hosting config changes need owner sign-off." }
+    ],
+    "denyCommands": ["git push", "firebase deploy", "gcloud", "rm -rf"],
+    "notes": ["Use the offline test profile; never reach production."]
+  },
+  "verify": [
+    { "id": "offline", "when": [], "cwd": ".", "commands": ["npm test"] }
+  ],
+  "boards": [
+    { "id": "global", "name": "Global Board", "builtin": true, "filter": { "match": "all" }, "verify": ["offline"] }
+  ],
+  "route": {
+    "planner": { "provider": "claude", "model": null },
+    "builder": { "provider": "codex", "model": null },
+    "reviewer": { "provider": "tfcode", "model": null }
+  },
+  "digest": {
+    "cadences": ["daily", "weekly"],
+    "timezone": "UTC",
+    "toEnv": "FACTORY_DIGEST_TO",
+    "fromEnv": "MAIL_FROM",
+    "replyToEnv": null
+  }
+}

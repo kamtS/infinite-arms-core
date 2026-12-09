@@ -1,0 +1,146 @@
+import type {
+  BoardAdapterKind,
+  BoardFilter,
+  BoardWithCounts,
+  Card,
+  CardKind,
+  ColumnId,
+  LabelPolicy,
+  PlanApprovalState,
+  Priority,
+  ProviderHealth,
+  RouteConfig,
+  Run,
+  RunArtifacts,
+  RunMode
+} from "./domain.js";
+import type { FactoryManifest } from "./manifest.js";
+
+export interface ApiErrorBody {
+  error: string;
+  code: string;
+  status: number;
+}
+
+export interface HealthResponse {
+  ok: true;
+  mode: "demo" | "live";
+}
+
+export interface ProductSummary {
+  slug: string;
+  name: string;
+  repo: string;
+  checkout: string;
+  defaultBranch: string;
+  boardAdapter: BoardAdapterKind;
+  labelPolicy: LabelPolicy;
+  mode: "demo" | "live";
+  openCardCount: number;
+  lastSyncedAt: string | null;
+}
+
+export interface ProductsResponse {
+  products: ProductSummary[];
+}
+
+export interface WrapProductRequest {
+  slug: string;
+  name: string;
+  repo: string;
+  checkout: string;
+  defaultBranch: string;
+}
+
+export interface ProductDetailResponse {
+  manifest: FactoryManifest;
+  checkoutExists: boolean;
+  lastSyncedAt: string | null;
+}
+
+export interface BoardsResponse {
+  boards: BoardWithCounts[];
+}
+
+export interface CreateBoardRequest {
+  name: string;
+  filter: BoardFilter;
+  verify?: string[];
+}
+
+export interface UpdateBoardRequest {
+  name?: string;
+  filter?: BoardFilter;
+  verify?: string[];
+}
+
+export interface CardsResponse {
+  cards: Card[];
+}
+
+export interface CreateCardRequest {
+  boardId?: string;
+  kind: CardKind;
+  priority?: Priority;
+  title: string;
+  body: string;
+  paths?: string[];
+}
+
+export interface UpdateCardRequest {
+  column?: ColumnId;
+  priority?: Priority;
+  kind?: CardKind;
+  title?: string;
+  body?: string;
+  boardId?: string;
+  paths?: string[];
+  route?: RouteConfig;
+  planApproval?: PlanApprovalState;
+}
+
+export interface CardDetailResponse {
+  card: Card;
+  runs: Run[];
+}
+
+export interface StartRunRequest {
+  mode?: RunMode;
+  dryRun?: boolean;
+  publishPr?: boolean;
+}
+
+export interface RunDetailResponse {
+  run: Run;
+  artifacts: RunArtifacts;
+}
+
+export interface ProvidersResponse {
+  providers: ProviderHealth[];
+}
+
+export interface SyncResponse {
+  imported: number;
+  updated: number;
+  totalOpenIssues: number;
+  syncedAt: string;
+  source: "demo" | "github_api" | "gh_cli" | "trello" | "asana" | "builtin";
+}
+
+export interface DigestPreviewResponse {
+  productSlug: string;
+  productName: string;
+  cadence: "daily" | "weekly";
+  windowLabel: string;
+  subject: string;
+  markdown: string;
+  html: string;
+  transport: "resend" | "local" | "off";
+  transportNote: string;
+}
+
+export interface DigestSendResponse {
+  status: "sent" | "not_configured" | "failed";
+  detail: string;
+  localCapture: boolean;
+}
