@@ -316,7 +316,7 @@ describe("orchestrator demo flow", () => {
 // ---------------------------------------------------------------------------
 // Live mode against a real temporary git repo with scripted providers.
 
-type Script = (ctx: ProviderRunContext) => string | Promise<string>;
+type Script = (ctx: ProviderRunContext) => string | Partial<ProviderExecutionResult> | Promise<string | Partial<ProviderExecutionResult>>;
 
 function scriptedProviders(scripts: Partial<Record<ProviderRunContext["role"], Script>>): ProviderRegistry & { calls: ProviderRunContext[] } {
   const real = createProviders({ PATH: "" });
@@ -327,8 +327,11 @@ function scriptedProviders(scripts: Partial<Record<ProviderRunContext["role"], S
     getHealth: (id) => ({ ...real.getHealth(id), state: "ready" }),
     async run(ctx): Promise<ProviderExecutionResult> {
       calls.push(ctx);
-      const output = await (scripts[ctx.role] ?? (() => "ok"))(ctx);
-      return { ok: true, output, exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      const res = await (scripts[ctx.role] ?? (() => "ok"))(ctx);
+      if (typeof res === "string") {
+        return { ok: true, output: res, exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      }
+      return { ok: true, output: "", exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription", ...res };
     }
   };
 }
@@ -480,5 +483,21 @@ describe("orchestrator live flow (temp git repo)", () => {
     const done = (await orchestrator.waitForRun(run.id))!;
     expect(done.status).toBe("planned");
     expect(providers.calls.map((c) => c.role)).toEqual(["planner"]);
+  });
+
+  it("surfaces stderr details on provider failure and returns planApproval to pending", async () => {
+    const providers = scriptedProviders({
+      planner: () => "plan",
+      builder: () => ({ ok: false, exitCode: 2, output: "Exited with code 2.\n\n--- stderr ---\nerror: bad flag\n" })
+    });
+    const { orchestrator, store } = setup({ manifest: liveManifest(checkout), mode: "live", providers, card: { paths: ["src/feature.ts"] } });
+    const planRun = await orchestrator.startRun("card_1", { mode: "plan" });
+    await orchestrator.waitForRun(planRun.id);
+    store.updateCard("card_1", { planApproval: "approved" });
+    const buildRun = await orchestrator.startRun("card_1", { mode: "build" });
+    const done = (await orchestrator.waitForRun(buildRun.id))!;
+    expect(done.status).toBe("failed");
+    expect(done.error).toContain("error: bad flag");
+    expect(store.getCard("card_1")!.planApproval).toBe("pending");
   });
 });

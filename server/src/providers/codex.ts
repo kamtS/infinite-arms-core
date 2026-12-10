@@ -5,9 +5,8 @@ import { CLI_SPECS } from "./discover.js";
 import { blockedResult, modelProblem, runLocalCli, toResult, type ProviderAdapter } from "./types.js";
 
 export function codexArgs(readOnly: boolean, model: string | null, outFile: string): string[] {
-  const sandbox = readOnly
-    ? ["--sandbox", "read-only"]
-    : ["--sandbox", "workspace-write", "--approve-for-me"];
+  // `--approve-for-me` implies the `workspace-write` sandbox; Codex 0.158+ rejects passing both.
+  const sandbox = readOnly ? ["--sandbox", "read-only"] : ["--approve-for-me"];
   return [
     "exec",
     ...sandbox,

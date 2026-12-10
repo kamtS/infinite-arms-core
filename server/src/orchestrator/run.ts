@@ -290,8 +290,11 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     if (state.controller.signal.aborted) throw new Halt("failed", "Cancelled.");
     if (result.blockedReason) throw new Halt("blocked", `${role} (${slot.provider}) blocked: ${result.blockedReason}`);
     if (!result.ok) {
-      const firstLine = result.output.split("\n").find((l) => l.trim()) ?? `exit ${result.exitCode}`;
-      throw new Halt("failed", `${role} (${slot.provider}) failed: ${firstLine.slice(0, 300)}`);
+      const lines = result.output.split("\n").map((l) => l.trim()).filter(Boolean);
+      const first = lines[0] ?? `exit ${result.exitCode}`;
+      const detail = lines.slice(1).find((l) => l !== "--- stderr ---");
+      const summary = detail && /^Exited with code \d+\.?$/.test(first) ? `${first} ${detail}` : first;
+      throw new Halt("failed", `${role} (${slot.provider}) failed: ${summary.slice(0, 300)}`);
     }
     return result;
   };
@@ -678,9 +681,13 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     } finally {
       if (approvalConsumed) {
         // A stale approval must never silently authorise a later, different build.
+        // If a build failed/blocked before shipping and a Plan Card exists, drop back to "pending"
+        // so the operator can re-approve and retry without regenerating the plan.
         const latest = store.getCard(state.card.id);
-        if (latest && latest.planApproval !== "none") {
-          state.card = store.updateCard(state.card.id, { planApproval: "none" }) ?? state.card;
+        const nextApproval =
+          state.run.status !== "pr_ready" && state.plan.trim().length > 0 ? "pending" : "none";
+        if (latest && latest.planApproval !== nextApproval) {
+          state.card = store.updateCard(state.card.id, { planApproval: nextApproval }) ?? state.card;
         }
       }
       // Plan-only runs leave nothing behind. Build runs keep their branch for the PR or inspection.

@@ -186,7 +186,7 @@ describe("adapter command lines", () => {
   it("codex", () => {
     expect(codexArgs(true, null, "/t/out")).toEqual(["exec", "--sandbox", "read-only", "--ephemeral", "--output-last-message", "/t/out", "-"]);
     expect(codexArgs(false, "gpt-5", "/t/out")).toEqual([
-      "exec", "--sandbox", "workspace-write", "--approve-for-me", "--ephemeral", "-m", "gpt-5", "--output-last-message", "/t/out", "-"
+      "exec", "--approve-for-me", "--ephemeral", "-m", "gpt-5", "--output-last-message", "/t/out", "-"
     ]);
   });
   it("tfcode", () => {
