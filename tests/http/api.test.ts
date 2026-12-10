@@ -260,6 +260,41 @@ describe("Infinite Arms API", () => {
       .expect(({ body }) => expect(body.code).toBe("mail_not_configured"));
   });
 
+  it("updates a product default route, rejects same-vendor critic, and updates idle open cards", async () => {
+    const openCard = await client.post("/api/products/work/cards").set("Idempotency-Key", "route-open").send(createBody).expect(201);
+    const activeCard = await client.post("/api/products/work/cards").set("Idempotency-Key", "route-active")
+      .send({ ...createBody, title: "Running card" }).expect(201);
+    const doneCard = await client.post("/api/products/work/cards").set("Idempotency-Key", "route-done")
+      .send({ ...createBody, title: "Shipped card" }).expect(201);
+    await client.patch(`/api/cards/${doneCard.body.card.id}`).send({ column: "done" }).expect(200);
+    await client.post(`/api/cards/${activeCard.body.card.id}/runs`).expect(201);
+
+    await client.patch("/api/products/work/route").send({
+      route: {
+        planner: { provider: "claude", model: null },
+        builder: { provider: "codex", model: null },
+        reviewer: { provider: "openai", model: null }
+      }
+    }).expect(400);
+
+    const nextRoute = {
+      planner: { provider: "codex", model: "gpt-6.2-sol" },
+      builder: { provider: "claude", model: null },
+      reviewer: { provider: "tfcode", model: null }
+    };
+    await client.patch("/api/products/work/route").send({ route: nextRoute, applyToIdleCards: true }).expect(200)
+      .expect(({ body }) => {
+        expect(body.manifest.route).toEqual(nextRoute);
+        expect(body.updatedCards).toBe(1);
+        expect(body.skippedActiveCards).toBe(1);
+      });
+
+    expect(store.getProduct("work")?.manifest.route).toEqual(nextRoute);
+    expect(store.getCard(openCard.body.card.id)?.route).toEqual(nextRoute);
+    expect(store.getCard(activeCard.body.card.id)?.route).not.toEqual(nextRoute);
+    expect(store.getCard(doneCard.body.card.id)?.route).not.toEqual(nextRoute);
+  });
+
   it("replays only events after Last-Event-ID, redacts log text, and ends on done", async () => {
     const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "sse").send(createBody).expect(201);
     await client.post(`/api/cards/${created.body.card.id}/runs`).expect(201);

@@ -19,6 +19,8 @@ import type {
   SyncResponse,
   UpdateBoardRequest,
   UpdateCardRequest,
+  UpdateProductRouteRequest,
+  UpdateProductRouteResponse,
   WrapProductRequest
 } from "@infinite-arms/shared";
 
@@ -295,6 +297,12 @@ export const api = {
 
   product(slug: string): Promise<ProductDetailResponse> {
     return request(slugPath(slug)).then(({ parsed }) => parsed as ProductDetailResponse);
+  },
+
+  updateProductRoute(slug: string, body: UpdateProductRouteRequest): Promise<UpdateProductRouteResponse> {
+    return request(`${slugPath(slug)}/route`, { method: "PATCH", json: body }).then(
+      ({ parsed }) => parsed as UpdateProductRouteResponse
+    );
   },
 
   boards(slug: string): Promise<{ boards: BoardWithCounts[] }> {

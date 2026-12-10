@@ -483,7 +483,7 @@ function RouteEditor({
   async function save() {
     const next = normalizeRoute(draft);
     if (sameUnderlyingVendor(next)) {
-      setLocalError("The reviewer has to be a different runtime.");
+      setLocalError("The critic has to be a different vendor from the builder.");
       return;
     }
     setLocalError(null);
@@ -521,7 +521,7 @@ function RouteEditor({
                     }))
                   }
                 >
-                  {optionsFor(providers, draft[role].provider).map((provider) => (
+                  {optionsFor(providers, draft[role].provider, role === "builder").map((provider) => (
                     <option key={provider.id} value={provider.id}>
                       {provider.label}
                     </option>
@@ -554,8 +554,8 @@ function RouteEditor({
   );
 }
 
-function optionsFor(providers: ProviderHealth[], current: ProviderId): ProviderHealth[] {
-  const ready = providers.filter((provider) => provider.state === "ready");
+function optionsFor(providers: ProviderHealth[], current: ProviderId, requireWrite: boolean): ProviderHealth[] {
+  const ready = providers.filter((provider) => provider.state === "ready" && (!requireWrite || provider.supportsWrite));
   if (ready.some((provider) => provider.id === current)) return ready;
   const existing = providers.find((provider) => provider.id === current);
   return existing ? [...ready, existing] : ready;

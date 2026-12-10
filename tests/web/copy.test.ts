@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isActiveRun, phaseLabel } from "../../web/src/copy";
+import { isActiveRun, phaseLabel, roleLabel } from "../../web/src/copy";
 
 describe("isActiveRun", () => {
   it("treats in-flight phases as active", () => {
@@ -21,5 +21,11 @@ describe("isActiveRun", () => {
 
   it("matches phaseLabel for planned runs", () => {
     expect(phaseLabel("planned")).toBeNull();
+  });
+
+  it("labels route roles as Planner, Builder, and Critic", () => {
+    expect(roleLabel("planner")).toBe("Planner");
+    expect(roleLabel("builder")).toBe("Builder");
+    expect(roleLabel("reviewer")).toBe("Critic");
   });
 });

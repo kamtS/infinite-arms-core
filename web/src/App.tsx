@@ -7,7 +7,8 @@ import type {
   ColumnId,
   ProductDetailResponse,
   ProductSummary,
-  ProviderHealth
+  ProviderHealth,
+  RouteConfig
 } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { BoardModal } from "./board-modal";
@@ -487,11 +488,30 @@ export function App() {
 
       {providersOpen && !clientView ? (
         <ProvidersDrawer
+          productName={currentProduct?.name ?? null}
+          defaultRoute={productDetail?.manifest.route ?? null}
           providers={providers}
           error={providersError}
           busy={providersBusy}
           onClose={() => setProvidersOpen(false)}
           onRefresh={() => void loadProviders()}
+          onSaveRoute={
+            selectedSlug
+              ? async (route: RouteConfig, applyToIdleCards: boolean) => {
+                  const res = await api.updateProductRoute(selectedSlug, { route, applyToIdleCards });
+                  setProductDetail((prev) => (prev ? { ...prev, manifest: res.manifest } : prev));
+                  if (applyToIdleCards) {
+                    const cardsRes = await api.cards(selectedSlug, selectedBoard);
+                    setCards(cardsRes.cards);
+                  }
+                  const cardNote =
+                    applyToIdleCards && res.updatedCards > 0
+                      ? ` (${res.updatedCards} card${res.updatedCards === 1 ? "" : "s"} updated${res.skippedActiveCards ? `, ${res.skippedActiveCards} active skipped` : ""})`
+                      : "";
+                  showToast(`Saved default route for ${currentProduct?.name ?? selectedSlug}${cardNote}.`);
+                }
+              : undefined
+          }
         />
       ) : null}
 

@@ -164,6 +164,47 @@ export function createHttp({
     res.json({ ...current, checkoutExists: checkoutExists(current.manifest.product.checkout) });
   });
 
+  api.patch("/products/:slug/route", (req, res) => {
+    const { slug } = req.params;
+    const { manifest } = product(slug);
+    const body = bodyFields(req.body, ["route", "applyToIdleCards"]);
+    if (body.route === undefined) invalidBody("Provide a route.");
+    if (body.applyToIdleCards !== undefined && typeof body.applyToIdleCards !== "boolean") {
+      invalidBody("applyToIdleCards must be a boolean.");
+    }
+    const updated = validateManifest({ ...manifest, route: body.route }, allowDemoRoute);
+    if (!allowDemoRoute && updated.route.builder.provider !== "demo") {
+      const builderHealth = providers.getHealth(updated.route.builder.provider);
+      if (!builderHealth.supportsWrite) {
+        throw new FactoryHttpError(
+          400,
+          "invalid_route",
+          `${builderHealth.label} cannot edit code, so it cannot be the builder.`
+        );
+      }
+    }
+    saveManifest(configsDir, updated);
+    store.upsertProduct(updated);
+    let updatedCards = 0;
+    let skippedActiveCards = 0;
+    if (body.applyToIdleCards) {
+      write(() => {
+        for (const existing of store.listCards(slug)) {
+          if (existing.column === "done") continue;
+          if (store.getActiveRunForCard(existing.id)) {
+            skippedActiveCards += 1;
+            continue;
+          }
+          if (JSON.stringify(existing.route) !== JSON.stringify(updated.route)) {
+            store.updateCard(existing.id, { route: updated.route });
+            updatedCards += 1;
+          }
+        }
+      });
+    }
+    res.json({ manifest: updated, updatedCards, skippedActiveCards });
+  });
+
   api.post("/products/:slug/sync", asyncRoute<{ slug: string }>(async (req, res) => {
     bodyFields(req.body, []);
     const { manifest } = product(req.params.slug);

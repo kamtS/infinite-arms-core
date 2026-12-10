@@ -119,7 +119,7 @@ export function boardAdapterLabel(adapter: BoardAdapterKind): string {
 export function roleLabel(role: RouteRole): string {
   if (role === "planner") return "Planner";
   if (role === "builder") return "Builder";
-  return "Reviewer";
+  return "Critic";
 }
 
 export function fallbackProviderLabel(id: ProviderId): string {

@@ -58,6 +58,17 @@ export interface ProductDetailResponse {
   lastSyncedAt: string | null;
 }
 
+export interface UpdateProductRouteRequest {
+  route: RouteConfig;
+  applyToIdleCards?: boolean;
+}
+
+export interface UpdateProductRouteResponse {
+  manifest: FactoryManifest;
+  updatedCards: number;
+  skippedActiveCards: number;
+}
+
 export interface BoardsResponse {
   boards: BoardWithCounts[];
 }
