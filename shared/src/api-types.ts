@@ -108,6 +108,8 @@ export interface UpdateCardRequest {
   paths?: string[];
   route?: RouteConfig;
   planApproval?: PlanApprovalState;
+  /** When approving, reject a plan that has since been replaced. */
+  planRunId?: string;
 }
 
 export interface CardDetailResponse {

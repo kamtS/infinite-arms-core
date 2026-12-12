@@ -3,22 +3,20 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { cardMatchesBoard, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
+import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { schema } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, schema } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 
 type Row = Record<string, SQLOutputValue>;
 type SqliteStore = FactoryStore & {
-  transaction<T>(write: () => T): T;
   recordLabelCreate(productSlug: string, label: string): void;
 };
 
 const now = () => new Date().toISOString();
-const active = "'queued', 'planning', 'building', 'verifying', 'reviewing'";
 const productSelect = `SELECT p.manifest_json, s.updated_after
   FROM products p LEFT JOIN sync_state s ON s.product_slug = p.slug`;
 
@@ -38,6 +36,7 @@ function cardFromRow(row: Row): Card {
     paths: JSON.parse(row.paths_json as string),
     issue: row.issue_json === null ? null : JSON.parse(row.issue_json as string),
     route: JSON.parse(row.route_json as string), planApproval: row.plan_approval as Card["planApproval"],
+    planRunId: row.plan_run_id as Card["planRunId"],
     prUrl: row.pr_url as Card["prUrl"], labelSync: row.label_sync as Card["labelSync"],
     latestRunStatus: row.latest_run_status as Card["latestRunStatus"],
     latestVerdict: row.latest_verdict as Card["latestVerdict"], latestError: row.latest_error as Card["latestError"],
@@ -50,6 +49,7 @@ function runFromRow(row: Row): Run {
     id: row.id as string, cardId: row.card_id as string, productSlug: row.product_slug as string,
     mode: row.mode as Run["mode"], dryRun: Boolean(row.dry_run), status: row.status as Run["status"],
     route: JSON.parse(row.route_json as string), branch: row.branch as string, worktree: row.worktree as string,
+    planDigest: row.plan_digest as Run["planDigest"],
     baseSha: row.base_sha as string, headSha: row.head_sha as Run["headSha"], prUrl: row.pr_url as Run["prUrl"],
     verdict: row.verdict as Run["verdict"], error: row.error as Run["error"], startedAt: row.started_at as Run["startedAt"],
     finishedAt: row.finished_at as Run["finishedAt"], createdAt: row.created_at as string
@@ -72,10 +72,19 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   const db = new DatabaseSync(filename);
   db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000");
   if (filename !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
-  db.exec(schema);
+  let inTransaction = false;
+  transaction(() => {
+    const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+    if (version > 2) throw new Error("This database requires a newer version of Infinite Arms.");
+    db.exec(schema);
+    if (version < 2) db.exec(bindPlanMigration);
+  });
 
   function transaction<T>(write: () => T): T {
+    // Synchronous store operations join the caller's transaction.
+    if (inTransaction) return write();
     db.exec("BEGIN IMMEDIATE");
+    inTransaction = true;
     try {
       const result = write();
       db.exec("COMMIT");
@@ -83,6 +92,8 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
+    } finally {
+      inTransaction = false;
     }
   }
 
@@ -100,7 +111,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   }
 
   function removeBoard(slug: string, id: string): void {
-    db.prepare("UPDATE cards SET board_id = 'global', updated_at = ? WHERE product_slug = ? AND board_id = ?")
+    db.prepare("UPDATE cards SET board_id = 'global', plan_approval = 'none', plan_run_id = NULL, updated_at = ? WHERE product_slug = ? AND board_id = ?")
       .run(now(), slug, id);
     db.prepare("DELETE FROM boards WHERE product_slug = ? AND id = ?").run(slug, id);
   }
@@ -120,6 +131,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     const product = getProduct(slug);
     if (!product) throw new Error("Unknown product");
     return product.manifest;
+  }
+
+  function getCard(id: string): Card | null {
+    const row = db.prepare("SELECT * FROM cards WHERE id = ?").get(id);
+    return row ? cardFromRow(row) : null;
   }
 
   function listCards(slug: string, id?: string): Card[] {
@@ -199,10 +215,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       });
     },
     listCards,
-    getCard(id) {
-      const row = db.prepare("SELECT * FROM cards WHERE id = ?").get(id);
-      return row ? cardFromRow(row) : null;
-    },
+    getCard,
     findCardByIssueNumber(slug, number) {
       const row = db.prepare(`SELECT * FROM cards WHERE product_slug = ? AND issue_json IS NOT NULL
         AND json_extract(issue_json, '$.number') = ?`).get(slug, number);
@@ -221,12 +234,24 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       return cardFromRow(row);
     },
     updateCard(id, patch) {
-      return updateRow("cards", id, patch, {
-        boardId: "board_id", column: '"column"', priority: "priority", kind: "kind", title: "title", body: "body",
-        paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", prUrl: "pr_url",
-        labelSync: "label_sync", latestRunStatus: "latest_run_status", latestVerdict: "latest_verdict",
-        latestError: "latest_error", updatedAt: "updated_at"
-      }, cardFromRow, { updatedAt: now() });
+      return transaction(() => {
+        const current = getCard(id);
+        if (!current) return null;
+        if (patch.planApproval === "none" || planInputsChanged(current, patch)) {
+          patch = { ...patch, planApproval: "none", planRunId: null };
+        }
+        return updateRow("cards", id, patch, {
+          boardId: "board_id", column: '"column"', priority: "priority", kind: "kind", title: "title", body: "body",
+          paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", planRunId: "plan_run_id", prUrl: "pr_url",
+          labelSync: "label_sync", latestRunStatus: "latest_run_status", latestVerdict: "latest_verdict",
+          latestError: "latest_error", updatedAt: "updated_at"
+        }, cardFromRow, { updatedAt: now() });
+      });
+    },
+    countActiveBuilds(slug) {
+      const row = db.prepare(`SELECT COUNT(*) AS total FROM runs
+        WHERE product_slug = ? AND status IN ('building', 'verifying', 'reviewing')`).get(slug);
+      return Number(row?.total ?? 0);
     },
     countOpenPrCards(slug) {
       const row = db.prepare(`SELECT COUNT(*) AS total FROM cards c WHERE c.product_slug = ?
@@ -245,23 +270,23 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       return row ? runFromRow(row) : null;
     },
     getActiveRunForCard(id) {
-      const row = db.prepare(`SELECT * FROM runs WHERE card_id = ? AND status IN (${active})`).get(id);
+      const row = db.prepare(`SELECT * FROM runs WHERE card_id = ? AND status IN (${activeStatusesSql})`).get(id);
       return row ? runFromRow(row) : null;
     },
     createRun(run) {
       const row = db.prepare(`INSERT INTO runs
         (id, card_id, product_slug, mode, dry_run, status, route_json, branch, worktree, base_sha, head_sha,
-          pr_url, verdict, error, started_at, finished_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
+          pr_url, verdict, error, started_at, finished_at, created_at, plan_digest)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
         run.id, run.cardId, run.productSlug, run.mode, Number(run.dryRun), run.status, JSON.stringify(run.route),
         run.branch, run.worktree, run.baseSha, run.headSha, run.prUrl, run.verdict, run.error,
-        run.startedAt, run.finishedAt, run.createdAt
+        run.startedAt, run.finishedAt, run.createdAt, run.planDigest ?? null
       )!;
       return runFromRow(row);
     },
     updateRun(id, patch) {
       return updateRow("runs", id, patch, {
-        status: "status", headSha: "head_sha", prUrl: "pr_url", verdict: "verdict",
+        status: "status", baseSha: "base_sha", planDigest: "plan_digest", headSha: "head_sha", prUrl: "pr_url", verdict: "verdict",
         error: "error", startedAt: "started_at", finishedAt: "finished_at"
       }, runFromRow);
     },
@@ -270,6 +295,10 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?, ?, ?) RETURNING *`)
         .get(runId, runId, event, JSON.stringify(cleanEventData(event, data)), now())!;
       return eventFromRow(row);
+    },
+    lastRunEventAt(runId) {
+      const row = db.prepare("SELECT created_at FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1").get(runId);
+      return row ? row.created_at as string : null;
     },
     listRunEvents(runId, afterSeq = 0) {
       return db.prepare("SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq")

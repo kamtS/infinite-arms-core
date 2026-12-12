@@ -43,6 +43,12 @@ export type RunStatus =
   | "failed"
   | "blocked";
 
+export const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ["queued", "planning", "building", "verifying", "reviewing"];
+
+export function isActiveRunStatus(status: RunStatus): boolean {
+  return ACTIVE_RUN_STATUSES.includes(status);
+}
+
 export type LabelSyncState =
   | "not-applicable"
   | "applied"
@@ -117,6 +123,8 @@ export interface Card {
   issue: IssueLink | null;
   route: RouteConfig;
   planApproval: PlanApprovalState;
+  /** Original Plan Card awaiting approval or available for a retry. */
+  planRunId?: string | null;
   prUrl: string | null;
   labelSync: LabelSyncState;
   latestRunStatus: RunStatus | null;
@@ -124,6 +132,13 @@ export interface Card {
   latestError: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Edits to scope invalidate a plan. Moving or reprioritising work does not. */
+export function planInputsChanged(card: Card, patch: Partial<Card>): boolean {
+  return (["title", "body", "kind", "boardId"] as const).some(
+    key => patch[key] !== undefined && patch[key] !== card[key]
+  ) || (patch.paths !== undefined && JSON.stringify(card.paths) !== JSON.stringify(patch.paths));
 }
 
 export interface Run {
@@ -138,6 +153,7 @@ export interface Run {
   worktree: string;
   baseSha: string;
   headSha: string | null;
+  planDigest?: string | null;
   prUrl: string | null;
   verdict: "PASS" | "FAIL" | null;
   error: string | null;

@@ -1,52 +1,12 @@
 import { spawn } from "node:child_process";
+import { sanitizeOutput } from "../redact.js";
+export { redactSecrets, stripAnsi, sanitizeOutput } from "../redact.js";
 
 /** Hard cap on any output we keep in memory, return, or persist. */
 export const MAX_OUTPUT_CHARS = 200_000;
 
 /** Grace period between SIGTERM and SIGKILL when cancelling a process group. */
 export const KILL_GRACE_MS = 1_000;
-
-const SECRET_PATTERN = /\b(sk-(?:live_|test_|proj-)?|sk_live_|sk_test_|ghp_|gho_|github_pat_|rk_|re_|whsec_)[A-Za-z0-9_-]{8,}/g;
-
-// CSI, OSC and single-character escape sequences.
-const ANSI_PATTERN =
-  // eslint-disable-next-line no-control-regex
-  /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001B[@-Z\\-_]|\u009B[0-?]*[ -/]*[@-~]/g;
-
-const LIVE_SECRET_ENV_KEYS = [
-  "TRELLO_API_KEY",
-  "TRELLO_API_TOKEN",
-  "ASANA_ACCESS_TOKEN",
-  "RESEND_API_KEY",
-  "INFINITE_ARMS_API_TOKEN",
-  "GH_TOKEN",
-  "GITHUB_TOKEN",
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "TOOTHFAIRY_API_KEY",
-  "OPENROUTER_API_KEY"
-] as const;
-
-/** Replace anything that looks like an API key, GitHub token, or live env credential with `[redacted]`. */
-export function redactSecrets(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  let out = text.replace(SECRET_PATTERN, "[redacted]");
-  for (const key of LIVE_SECRET_ENV_KEYS) {
-    const val = env[key]?.trim();
-    if (val && val.length >= 6) {
-      out = out.replaceAll(val, "[redacted]");
-    }
-  }
-  return out;
-}
-
-export function stripAnsi(text: string): string {
-  return text.replace(ANSI_PATTERN, "");
-}
-
-/** Strip terminal escapes, then redact secrets. Every log line and returned output goes through this. */
-export function sanitizeOutput(text: string): string {
-  return redactSecrets(stripAnsi(text));
-}
 
 /**
  * Keep the head and tail of long output (errors usually sit at the end) and
@@ -142,47 +102,50 @@ class BoundedBuffer {
     }
   }
 
-  value(): string {
+  value(env: NodeJS.ProcessEnv): string {
     const joined = this.dropped > 0 ? `${this.head}\n…[${this.dropped} chars dropped]…\n${this.tail}` : this.head + this.tail;
-    return truncateOutput(sanitizeOutput(joined));
+    return truncateOutput(sanitizeOutput(joined, env));
   }
 }
 
 /** Splits streamed chunks into whole lines so a secret is never split across two redaction passes. */
 class LineEmitter {
   private pending = "";
+  private skipping = false;
 
   constructor(
     private readonly stream: "stdout" | "stderr",
+    private readonly env: NodeJS.ProcessEnv,
     private readonly onLog?: RunCliOptions["onLog"]
   ) {}
 
   push(chunk: string): void {
     if (!this.onLog) return;
-    this.pending += chunk;
-    const lastNewline = this.pending.lastIndexOf("\n");
-    if (lastNewline === -1) {
-      // Avoid holding a pathological newline-free stream forever.
-      if (this.pending.length > 8_192) this.flush();
-      return;
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf("\n", start);
+      const end = newline < 0 ? chunk.length : newline + 1;
+      if (!this.skipping) {
+        this.pending += chunk.slice(start, end);
+        // Do not flush a partial line: a token could straddle the boundary.
+        if (this.pending.length > 8192) {
+          this.pending = "";
+          this.skipping = true;
+          this.onLog(this.stream, "[long log line omitted]\n");
+        }
+      }
+      if (newline >= 0) this.flush();
+      start = end;
     }
-    const complete = this.pending.slice(0, lastNewline + 1);
-    this.pending = this.pending.slice(lastNewline + 1);
-    this.emit(complete);
   }
 
   flush(): void {
     if (this.pending) {
-      this.emit(this.pending);
-      this.pending = "";
+      const clean = sanitizeOutput(this.pending, this.env);
+      if (clean.trim()) this.onLog?.(this.stream, clean);
     }
-  }
-
-  private emit(text: string): void {
-    const clean = sanitizeOutput(text);
-    if (clean.trim().length > 0) {
-      this.onLog?.(this.stream, clean);
-    }
+    this.pending = "";
+    this.skipping = false;
   }
 }
 
@@ -208,8 +171,8 @@ export function runCli(opts: RunCliOptions): Promise<RunCliResult> {
   return new Promise((resolve) => {
     const stdoutBuf = new BoundedBuffer(MAX_OUTPUT_CHARS);
     const stderrBuf = new BoundedBuffer(MAX_OUTPUT_CHARS);
-    const stdoutLines = new LineEmitter("stdout", opts.onLog);
-    const stderrLines = new LineEmitter("stderr", opts.onLog);
+    const stdoutLines = new LineEmitter("stdout", opts.env, opts.onLog);
+    const stderrLines = new LineEmitter("stderr", opts.env, opts.onLog);
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -225,11 +188,11 @@ export function runCli(opts: RunCliOptions): Promise<RunCliResult> {
       stderrLines.flush();
       resolve({
         exitCode,
-        stdout: stdoutBuf.value(),
-        stderr: stderrBuf.value(),
+        stdout: stdoutBuf.value(opts.env),
+        stderr: stderrBuf.value(opts.env),
         timedOut,
         aborted,
-        ...(spawnError ? { spawnError: sanitizeOutput(spawnError) } : {})
+        ...(spawnError ? { spawnError: sanitizeOutput(spawnError, opts.env) } : {})
       });
     };
 
@@ -254,6 +217,7 @@ export function runCli(opts: RunCliOptions): Promise<RunCliResult> {
     }
 
     const terminate = () => {
+      if (killTimer) return;
       killGroup(child.pid, "SIGTERM");
       killTimer = setTimeout(() => killGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
       killTimer.unref();

@@ -17,6 +17,7 @@ import type {
   ProviderId,
   RouteConfig,
   RouteRole,
+  RouteSlot,
   Run,
   RunArtifacts,
   RunMode,
@@ -59,6 +60,7 @@ export interface OutboxRecord {
 
 export interface FactoryStore {
   close(): void;
+  transaction<T>(write: () => T): T;
 
   // Products
   upsertProduct(manifest: FactoryManifest): void;
@@ -104,6 +106,7 @@ export interface FactoryStore {
       issue: IssueLink | null;
       route: RouteConfig;
       planApproval: PlanApprovalState;
+      planRunId: string | null;
       prUrl: string | null;
       labelSync: LabelSyncState;
       latestRunStatus: RunStatus | null;
@@ -112,6 +115,7 @@ export interface FactoryStore {
     }>
   ): Card | null;
   countOpenPrCards(productSlug: string): number;
+  countActiveBuilds(productSlug: string): number;
 
   // Runs & Events
   listRunsForCard(cardId: string, limit?: number): Run[];
@@ -123,7 +127,7 @@ export interface FactoryStore {
     patch: Partial<
       Pick<
         Run,
-        "status" | "headSha" | "prUrl" | "verdict" | "error" | "startedAt" | "finishedAt"
+        "status" | "baseSha" | "planDigest" | "headSha" | "prUrl" | "verdict" | "error" | "startedAt" | "finishedAt"
       >
     >
   ): Run | null;
@@ -132,6 +136,7 @@ export interface FactoryStore {
     event: RunEventRecord["event"],
     data: Record<string, unknown>
   ): RunEventRecord;
+  lastRunEventAt(runId: string): string | null;
   listRunEvents(runId: string, afterSeq?: number): RunEventRecord[];
 
   // Activity & Outbox & Idempotency
@@ -199,6 +204,8 @@ export interface ProviderRegistry {
 }
 
 export interface StartRunOptions {
+  /** One-off planner override, accepted only for plan runs. */
+  planner?: RouteSlot;
   mode?: RunMode;
   dryRun?: boolean;
   publishPr?: boolean;
@@ -224,6 +231,7 @@ export interface BoardAdapter {
 }
 
 export interface Orchestrator {
+  isPlanCurrent?(card: Card): boolean;
   startRun(cardId: string, options?: StartRunOptions): Promise<Run>;
   cancelRun(runId: string): boolean;
   cancelAllActiveRuns?(): void;

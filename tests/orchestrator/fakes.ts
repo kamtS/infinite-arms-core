@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
   parseManifest,
+  isActiveRunStatus,
   type BoardDef,
   type Card,
   type FactoryManifest,
@@ -53,8 +54,6 @@ export function makeCard(overrides: Partial<Card> = {}): Card {
   };
 }
 
-const ACTIVE = new Set(["queued", "planning", "building", "verifying", "reviewing"]);
-
 export class FakeStore implements FactoryStore {
   products = new Map<string, { manifest: FactoryManifest; lastSyncedAt: string | null }>();
   cards = new Map<string, Card>();
@@ -69,6 +68,7 @@ export class FakeStore implements FactoryStore {
   }
 
   close(): void {}
+  transaction<T>(write: () => T): T { return write(); }
   upsertProduct(manifest: FactoryManifest): void {
     this.products.set(manifest.product.slug, { manifest, lastSyncedAt: null });
   }
@@ -116,6 +116,9 @@ export class FakeStore implements FactoryStore {
     this.cards.set(id, next);
     return { ...next };
   }
+  countActiveBuilds(slug: string) {
+    return [...this.runs.values()].filter(r => r.productSlug === slug && ["building", "verifying", "reviewing"].includes(r.status)).length;
+  }
   countOpenPrCards() {
     return this.openPrCards;
   }
@@ -130,7 +133,7 @@ export class FakeStore implements FactoryStore {
     return r ? { ...r } : null;
   }
   getActiveRunForCard(cardId: string) {
-    return [...this.runs.values()].find((r) => r.cardId === cardId && ACTIVE.has(r.status)) ?? null;
+    return [...this.runs.values()].find((r) => r.cardId === cardId && isActiveRunStatus(r.status)) ?? null;
   }
   createRun(run: Run) {
     this.runs.set(run.id, { ...run });
@@ -148,6 +151,9 @@ export class FakeStore implements FactoryStore {
     const rec: RunEventRecord = { runId, seq, event, data, createdAt: new Date().toISOString() };
     this.events.push(rec);
     return rec;
+  }
+  lastRunEventAt(runId: string) {
+    return this.listRunEvents(runId).at(-1)?.createdAt ?? null;
   }
   listRunEvents(runId: string, afterSeq = 0) {
     return this.events.filter((e) => e.runId === runId && e.seq > afterSeq);

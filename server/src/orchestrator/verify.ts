@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { FactoryManifest, VerifyProfile } from "@infinite-arms/shared";
 import { MAX_OUTPUT_CHARS, runCli, sanitizeOutput, scrubEnv, truncateOutput } from "../providers/cli.js";
+import { insideWorktree } from "./worktree.js";
 import { checkCommandAllowed, globMatch, tokenizeCommand } from "./protect.js";
 
 /**
@@ -75,7 +76,7 @@ export async function runVerification(input: RunVerificationInput): Promise<Veri
   outer: for (const profile of input.profiles) {
     const cwd = path.resolve(input.worktree, profile.cwd);
     const rel = path.relative(input.worktree, cwd);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
       failure = `Verify profile "${profile.id}" cwd escapes the worktree.`;
       steps.push({ profile: profile.id, command: `(cd ${profile.cwd})`, exitCode: null, status: "denied", output: failure });
       break;
@@ -91,6 +92,11 @@ export async function runVerification(input: RunVerificationInput): Promise<Veri
         steps.push({ profile: profile.id, command, exitCode: 0, status: "simulated", output: "[demo] allowed by guardrails; not executed." });
         input.onLog?.("stdout", `[verify:${profile.id}] ${command} — simulated pass\n`);
         continue;
+      }
+      if (!insideWorktree(input.worktree, cwd)) {
+        failure = `Verify profile "${profile.id}" cwd is missing or resolves outside the worktree.`;
+        steps.push({ profile: profile.id, command, exitCode: null, status: "denied", output: failure });
+        break outer;
       }
       const [bin, ...args] = tokenizeCommand(command);
       input.onLog?.("stdout", `[verify:${profile.id}] $ ${command}\n`);

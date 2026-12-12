@@ -144,6 +144,17 @@ describe("runCli", () => {
     expect(logs.join("")).not.toContain("ghp_");
   });
 
+  it("keeps partial and oversized log lines from exposing runner credentials", async () => {
+    const logs: string[] = [];
+    const res = await runCli({
+      bin: process.execPath, cwd: tmp, env: { ...BASE_ENV, CURSOR_API_KEY: "fixture-credential" },
+      args: ["-e", "process.stdout.write('x'.repeat(8193)+'fixture-');setTimeout(()=>console.log('credential\\n'+process.env.CURSOR_API_KEY),20)"],
+      onLog: (_stream, text) => logs.push(text)
+    });
+    expect(res.stdout).not.toContain("fixture-credential");
+    expect(logs.join("")).toBe("[long log line omitted]\n[redacted]\n");
+  });
+
   it("kills the whole process group on timeout", async () => {
     const marker = path.join(tmp, "grandchild-survived");
     const started = Date.now();
