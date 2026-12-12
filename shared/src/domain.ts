@@ -95,6 +95,11 @@ export const CLI_PROVIDER_IDS: readonly ProviderId[] = [
   "antigravity"
 ] as const;
 
+/** A detected API key or CLI binary may only be a discovery slot. */
+export function isLiveRunner(provider: ProviderId): boolean {
+  return CLI_PROVIDER_IDS.includes(provider) && provider !== "antigravity";
+}
+
 export const API_PROVIDER_IDS: readonly ProviderId[] = [
   "anthropic",
   "openai",

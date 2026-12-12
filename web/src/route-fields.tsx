@@ -1,4 +1,4 @@
-import type { ProviderHealth, ProviderId, RouteConfig, RouteRole } from "@infinite-arms/shared";
+import { isLiveRunner, type ProviderHealth, type ProviderId, type RouteConfig, type RouteRole } from "@infinite-arms/shared";
 import { fallbackProviderLabel, roleLabel } from "./copy";
 
 export const ROLES: readonly RouteRole[] = ["planner", "builder", "reviewer"];
@@ -19,7 +19,7 @@ export function RouteFields({ route, providers, disabled, onChange }: {
       {ROLES.map((role) => {
         const slot = route[role];
         const choices = providers.filter((item) => item.id === slot.provider ||
-          (item.state === "ready" && (role !== "builder" || item.supportsWrite)));
+          (isLiveRunner(item.id) && item.state === "ready" && (role !== "builder" || item.supportsWrite)));
         return (
           <div className="split" key={role}>
             <label className="field">

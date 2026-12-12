@@ -2,9 +2,17 @@
 
 Infinite Arms Core is designed to run wherever your repositories and coding runners live — locally on a workstation using your existing CLI subscriptions, inside Docker Compose, or headless on a private VPS behind a VPN or TLS reverse proxy.
 
+## Upgrading an existing installation
+
+Stop the server and any polling daemons before upgrading. Back up the configs and data directory, including any custom database or artifact paths. Upgrade the CLI, API and daemon together.
+
+On first launch the store migrates to schema version 2. It preserves cards, activity, run history and artifacts. Older pending and approved plans lack a verifiable link to a specific document. The migration clears those flags once. Generate and approve a fresh Plan Card before the next gated build.
+
+Clients approving a card can send the `planRunId` they displayed alongside `planApproval: "approved"`. The API returns a conflict if that plan has been replaced. The server also verifies the saved plan against the card and repository before starting the builder.
+
 ## 1. Local Mac / Workstation (BYO Subscription Runners)
 
-Running locally is the recommended starting point when using bring-your-own subscription CLIs (`claude`, `codex`, `tfcode`, `cursor`, `antigravity`).
+Running locally is the recommended starting point when using bring-your-own subscription CLIs (`claude`, `codex`, `tfcode`, `cursor`).
 
 ### Setup
 
@@ -27,7 +35,7 @@ npm run infinite-arms -- doctor
 npm run dev:demo
 
 # Create a disposable local git repo in data/sandbox-repo + data/sandbox.factory.config.json
-node scripts/create-sandbox.mjs --reset
+node scripts/create-sandbox.mjs
 ```
 
 The CLI flag `--demo` and the server setting `FACTORY_MODE=demo` use the same demo database. They load existing products or the bundled examples when `configs/` is empty. Product changes made in demo mode go to `data/demo-configs/`. A demo copy takes precedence over a live config with the same slug until you move that copy aside. Demo digests stay local, even when Resend credentials are available.
@@ -54,6 +62,8 @@ The UI preserves the filename of an existing product config when saving edits. I
 ## 2. Docker Compose (Self-Hosted Container)
 
 The included [`Dockerfile`](../Dockerfile) builds `shared`, `server`, and `web` in a multi-stage `node:22-bookworm-slim` image, runs as the non-root `node` user, and checks `http://127.0.0.1:4317/api/health`.
+
+The image includes the demo products, Git, and the compiled API, CLI and web app. Supply your own runner binaries and authentication for real builds. Publishing draft PRs also needs `gh` in the runtime image.
 
 ### Launch with loopback-only binding
 

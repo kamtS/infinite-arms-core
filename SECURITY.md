@@ -4,13 +4,19 @@ Infinite Arms Core is designed to orchestrate AI coding agents against real repo
 
 ## Threat Model & Defenses
 
+### Execution boundaries
+
+Use a trusted checkout and review its scripts, hooks and runner permissions before enabling live mode. Git worktrees isolate source changes but share repository metadata and may link to the checkout's installed dependencies. Run unfamiliar repositories in a disposable environment with restricted permissions. A CLI can access files available to its operating-system user.
+
+The command denylist applies to verification commands launched by Infinite Arms. It cannot constrain every subprocess launched by a runner or repository script. Path checks inspect Git-visible changes. Ignored files and effects outside the worktree are outside those checks.
+
 ### 1. Untrusted Issue & Card Bodies (Prompt Injection)
 
 Issues, Trello cards, and Asana tasks may contain text written by external reporters or untrusted collaborators. Infinite Arms Core treats all card titles, descriptions, and comments as **untrusted data**:
 
 - Card content is never interpolated into a shell command. Git, runner CLIs, and verification commands are executed with argument arrays and validated inputs.
-- Manifest product fields (`product.checkout`, `product.defaultBranch`) reject option-injection patterns such as leading `-`, `..` traversals, and whitespace.
-- Planner and reviewer phases run in read-only mode (and are diff-checked afterward for runners whose read-only mode is policy-based).
+- The manifest rejects checkout paths beginning with a dash and default branch names containing whitespace or `..` or beginning with a dash.
+- Planner and reviewer phases request read-only mode. The factory checks the worktree before and after each phase. A changed checkout, tracked content or branch stops the run.
 - Protected path rules (`rules.protected` with `deny` or `plan_only`) and command denylists (`rules.denyCommands`) are enforced independently of model output before any PR is proposed.
 
 ### 2. Allowlisted Approvers on External Boards (Trello & Asana)
@@ -19,7 +25,7 @@ When running headless against an external board, moving a card into the `ready` 
 
 - Configure `board.approvers` in your `factory.config.json` with the exact Trello usernames or Asana user emails/GIDs permitted to approve work.
 - External board approval is **fail-closed**: cards moved or approved by users outside `board.approvers` are not eligible for automated builds.
-- Keep `rules.requirePlanApproval: true` (the default) so a plain-English Plan Card must be explicitly signed off before code edits begin.
+- Keep `rules.requirePlanApproval: true` (the default). Approval is bound to the saved Plan Card and its scope. The daemon checks the current plan or retry marker in board history before accepting a new decision. See [board approval and recovery](docs/BOARD_ADAPTERS.md).
 
 ### 3. BYO-Runner Subscription Token Isolation
 
@@ -43,7 +49,7 @@ Infinite Arms Core is **loopback-only by default**:
 
 Infinite Arms Core enforces a hard boundary between automated work and shipped production code:
 
-- Every build executes in an isolated git worktree on a new branch.
+- Every live build executes in a Git worktree on a new branch. After verification, the branch and tracked files must still match the factory commit. The push names the reviewed commit explicitly.
 - Infinite Arms Core **never pushes to `main`**, **never auto-merges**, and **never deploys**.
 - Builder and reviewer slots must resolve to **different underlying model vendors** (`canonicalVendor`), preventing a single vendor from silently grading its own patch.
 - Open Draft PRs per product are capped by `rules.maxOpenPrs` (default `2`).

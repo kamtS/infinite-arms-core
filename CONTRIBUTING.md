@@ -4,14 +4,14 @@ Thank you for contributing to **Infinite Arms Core**. This guide covers the loca
 
 ## Prerequisites
 
-- **Node.js 22+** (uses Node's built-in `node:sqlite`)
+- **Node.js 22.13+** (uses Node's built-in `node:sqlite`)
 - **npm** (workspaces)
 - **git**
 
 ## Local Development
 
 ```bash
-npm install
+npm ci
 
 # Run in zero-token demo mode (API on :4317, web UI on :4318)
 npm run dev:demo
@@ -35,6 +35,16 @@ This runs four steps in order:
 3. `npm run build` — Production build for `shared`, `server`, and `web`.
 4. `npm run check:public` — Privacy and secret-hygiene audit (`scripts/check-public-clean.mjs`).
 
+## Code map
+
+- `shared/src` defines the manifest, API shapes, board membership, plan scope and active run statuses.
+- `server/src/runtime.ts` opens the store and wires the CLI and HTTP server to the same services. `store/schema.ts` holds SQLite initialization and migration SQL.
+- `server/src/orchestrator/run.ts` coordinates transitions. `reservation.ts` claims the card, `preflight.ts` checks eligibility, `artifacts.ts` verifies the saved plan, `phases.ts` runs providers and verification, and `delivery.ts` prepares or publishes a draft.
+- `server/src/boards/daemon.ts` synchronizes cards and records delivery checkpoints. Trello and Asana translate their histories into the actions used by `boards/approval.ts`.
+- `web/src/workspace.ts` owns the product and card snapshot. `card-run.ts` and `run-artifacts.tsx` track the current run and the plan offered for approval.
+
+The lifecycle tests share SQLite between independent orchestrators. The Git tests use disposable repositories, scripted runners and a local bare remote. Neither suite requires an API key.
+
 ## Adding a New Board Adapter
 
 1. Add the adapter identifier to `BoardAdapterKind` and `BOARD_ADAPTER_KINDS` in `shared/src/domain.ts`.
@@ -49,7 +59,7 @@ This runs four steps in order:
 ## Adding a New Runtime Adapter
 
 1. Add the provider ID to `ProviderId`, `PROVIDER_IDS`, and `canonicalVendor()` in `shared/src/domain.ts`.
-2. Register the CLI spec or API slot in `server/src/providers/` with:
+2. Update `isLiveRunner` for providers that can execute jobs. Register the CLI spec or API slot in `server/src/providers/` with:
    - Explicit minimal `envKeys` allowlist (never pass unrelated tokens to child CLIs).
    - Accurate `supportsWrite` and `readOnlyEnforced` metadata.
    - Output sanitization and secret redaction.

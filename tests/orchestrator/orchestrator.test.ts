@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -131,6 +131,17 @@ describe("verify.ts", () => {
     expect(selectVerifyProfiles(northstar, ["src/x.ts"], ["offline"]).map((p) => p.id)).toEqual(["offline"]);
   });
 
+  it("refuses a verification directory linked outside the worktree", async () => {
+    const root = mkdtempSync(path.join(tmp, "verify-"));
+    symlinkSync(tmp, path.join(root, "outside"), "dir");
+    const result = await runVerification({
+      profiles: [{ id: "unit", when: [], cwd: "outside", commands: ["node --version"] }],
+      worktree: root, denyCommands: [], signal: new AbortController().signal
+    });
+    expect(result.steps[0]?.status).toBe("denied");
+    expect(result.failure).toMatch(/outside the worktree/);
+  });
+
   it("refuses denied commands before running anything", async () => {
     const res = await runVerification({
       profiles: [{ id: "bad", when: [], cwd: ".", commands: ["npm test", "git push origin HEAD"] }],
@@ -154,6 +165,7 @@ function setup(
     storeOpenPrs?: number;
     mode?: "demo" | "live";
     providers?: ProviderRegistry;
+    ghBin?: string;
   } = {}
 ) {
   const manifest = opts.manifest ?? acme;
@@ -162,7 +174,7 @@ function setup(
   const github = fakeGithub(opts.mode ?? "demo", opts.openPrs ?? 0);
   const providers = opts.providers ?? createProviders({ NODE_ENV: "test", PATH: "" });
   const runsDir = mkdtempSync(path.join(tmp, "runs-"));
-  const orchestrator = createOrchestrator({ store, github, providers, runsDir, mode: opts.mode ?? "demo", env: { NODE_ENV: "test", PATH: process.env.PATH ?? "", FACTORY_SKIP_FETCH: "1" } });
+  const orchestrator = createOrchestrator({ store, github, providers, runsDir, mode: opts.mode ?? "demo", env: { NODE_ENV: "test", PATH: process.env.PATH ?? "", FACTORY_SKIP_FETCH: "1", FACTORY_GH_BIN: opts.ghBin } });
   return { store, github, orchestrator, runsDir };
 }
 
@@ -412,6 +424,83 @@ describe("orchestrator live flow (temp git repo)", () => {
     expect(orchestrator.readArtifact(run.id, "pr_preview")).toContain("Not published: dry run");
     // The user's checkout is untouched.
     expect(readFileSync(path.join(checkout, "src", "feature.ts"), "utf8")).toContain("41");
+  });
+
+  it("uses a one-off planner override without changing the card route", async () => {
+    const providers = scriptedProviders({ planner: () => "plan" });
+    const { orchestrator, store } = setup({ manifest: liveManifest(checkout), mode: "live", providers });
+    const run = await orchestrator.startRun("card_1", { mode: "plan", planner: { provider: "cursor", model: null } });
+    expect(await orchestrator.waitForRun(run.id)).toMatchObject({ status: "planned" });
+    expect(providers.calls[0]?.provider).toBe("cursor");
+    expect(store.getCard("card_1")?.route.planner.provider).toBe("claude");
+  });
+
+  it("stops before review when verification modifies the tracked change", async () => {
+    const manifest = liveManifest(checkout);
+    manifest.rules.requirePlanApproval = false;
+    manifest.verify[0]!.commands = ["git restore src/feature.ts", "git checkout HEAD~1 -- src/feature.ts"];
+    const providers = scriptedProviders({
+      builder: ctx => {
+        writeFileSync(path.join(ctx.cwd, "src", "feature.ts"), "export const answer = 42;\n");
+        return "changed";
+      }
+    });
+    const { orchestrator } = setup({ manifest, mode: "live", providers });
+    const run = await orchestrator.startRun("card_1");
+    expect(await orchestrator.waitForRun(run.id)).toMatchObject({ status: "blocked", error: expect.stringContaining("Verification changed") });
+    expect(providers.calls.map(c => c.role)).toEqual(["planner", "builder"]);
+  });
+
+  it("reports requested publication failures instead of marking them PR ready", async () => {
+    const manifest = liveManifest(checkout);
+    manifest.rules.requirePlanApproval = false;
+    const providers = scriptedProviders({
+      builder: ctx => {
+        writeFileSync(path.join(ctx.cwd, "src", "feature.ts"), "export const answer = 42;\n");
+        return "changed";
+      },
+      reviewer: () => "VERDICT: PASS"
+    });
+    const { orchestrator, store } = setup({ manifest, mode: "live", providers });
+    // This fixture has no origin. No remote operation can succeed.
+    const run = await orchestrator.startRun("card_1", { publishPr: true, dryRun: false });
+    expect(await orchestrator.waitForRun(run.id)).toMatchObject({
+      status: "failed", error: expect.stringContaining("Push failed"), prUrl: null
+    });
+    expect(store.getCard("card_1")!.column).not.toBe("in_review");
+    expect(orchestrator.readArtifact(run.id, "pr_preview")).toContain("Push failed");
+  });
+
+  it("pushes the checked SHA to a disposable origin and requests only a draft PR", async () => {
+    const local = initRepo("publish-local");
+    const remote = path.join(tmp, "bare.git");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: local, encoding: "utf8", stdio: "pipe" }).trim();
+    git("init", "--bare", "-b", "main", remote);
+    git("remote", "add", "origin", remote);
+    const ghBin = path.join(tmp, "fake-gh");
+    writeFileSync(ghBin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.slice(0,3).join(' ') !== 'pr create --draft') process.exit(1);
+if (args[args.indexOf('--base')+1] !== 'main' || !args[args.indexOf('--head')+1].startsWith('factory/')) process.exit(2);
+if (!fs.readFileSync(args[args.indexOf('--body-file')+1], 'utf8').includes('Independent critic: **PASS**')) process.exit(3);
+console.log('https://github.com/acme-org/acme-storefront/pull/123');
+`);
+    chmodSync(ghBin, 0o755);
+    const manifest = liveManifest(local);
+    manifest.rules.requirePlanApproval = false;
+    const providers = scriptedProviders({
+      builder: ctx => {
+        writeFileSync(path.join(ctx.cwd, "src", "feature.ts"), "export const answer = 42;\n");
+        return "changed";
+      },
+      reviewer: () => "VERDICT: PASS"
+    });
+    const { orchestrator } = setup({ manifest, mode: "live", providers, ghBin });
+    const run = await orchestrator.startRun("card_1", { publishPr: true, dryRun: false });
+    const done = (await orchestrator.waitForRun(run.id))!;
+    expect(done).toMatchObject({ status: "pr_ready", prUrl: "https://github.com/acme-org/acme-storefront/pull/123" });
+    expect(git("--git-dir", remote, "show-ref", "--heads")).toBe(`${done.headSha} refs/heads/${done.branch}`);
   });
 
   it("blocks when the builder touches a protected path", async () => {

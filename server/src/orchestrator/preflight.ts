@@ -1,4 +1,4 @@
-import { canonicalVendor, type RouteRole } from "@infinite-arms/shared";
+import { canonicalVendor, isLiveRunner, type RouteRole } from "@infinite-arms/shared";
 import type { GithubGateway, ProviderRegistry } from "../contracts.js";
 import { evaluatePaths } from "./protect.js";
 import { Halt, type RunState } from "./state.js";
@@ -37,7 +37,7 @@ export function checkRoutes(state: RunState, providers: ProviderRegistry): void 
     if (health.state !== "ready") {
       throw new Halt("blocked", `${health.label} is not available for the ${role} role: ${health.detail}`);
     }
-    if (health.kind === "api" || id === "antigravity") {
+    if (!isLiveRunner(id)) {
       throw new Halt("blocked", `${health.label} supports detection only. Choose a runnable CLI for ${role}.`);
     }
     if (role === "builder" && !health.supportsWrite) {

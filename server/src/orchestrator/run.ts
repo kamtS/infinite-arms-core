@@ -24,7 +24,7 @@ export interface OrchestratorDeps {
   providers: ProviderRegistry;
   runsDir?: string;
   mode?: "demo" | "live";
-  /** Env used for provider subprocesses and publish credentials. Defaults to process.env. */
+  /** Environment for verification and draft PR publication. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
 
@@ -109,6 +109,9 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     const current = store.getCard(state.card.id);
     if (!current || store.getActiveRunForCard(state.card.id)?.id !== state.run.id) {
       throw new Halt("failed", "This run is no longer active.");
+    }
+    if (current.issue?.state === "closed" && state.card.issue?.state === "open") {
+      throw new Halt("blocked", "The linked issue closed while the run was active.");
     }
     if (planInputsChanged(state.card, current)) {
       throw new Halt("blocked", "Card scope changed during the run. Generate a fresh Plan Card.");

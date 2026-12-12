@@ -1,4 +1,4 @@
-import { parseManifest, FactoryConfigError, type FactoryManifest } from "@infinite-arms/shared";
+import { isLiveRunner, parseManifest, FactoryConfigError, type FactoryManifest } from "@infinite-arms/shared";
 import type { ProviderRegistry } from "../contracts.js";
 import { FactoryHttpError } from "./errors.js";
 
@@ -42,6 +42,9 @@ export function validateRoute(
 ): FactoryManifest {
   const updated = validateManifest({ ...manifest, route }, allowDemoRoute);
   if (!allowDemoRoute) {
+    for (const [role, slot] of Object.entries(updated.route)) {
+      if (!isLiveRunner(slot.provider)) invalidBody(`Choose a runnable CLI for ${role}. ${slot.provider} supports detection only.`);
+    }
     const builder = providers.getHealth(updated.route.builder.provider);
     if (!builder.supportsWrite) {
       throw new FactoryHttpError(400, "invalid_route", `${builder.label} cannot edit code, so it cannot be the builder.`);
