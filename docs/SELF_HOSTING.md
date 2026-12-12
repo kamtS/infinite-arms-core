@@ -30,6 +30,10 @@ npm run dev:demo
 node scripts/create-sandbox.mjs --reset
 ```
 
+The CLI flag `--demo` and the server setting `FACTORY_MODE=demo` use the same demo database. They load existing products or the bundled examples when `configs/` is empty. Product changes made in demo mode go to `data/demo-configs/`. A demo copy takes precedence over a live config with the same slug until you move that copy aside. Demo digests stay local, even when Resend credentials are available.
+
+To try live worktrees against the disposable sandbox, copy `data/sandbox.factory.config.json` into `configs/` and restart in live mode.
+
 ### Wrap a real local repository
 
 1. Copy an example manifest from `examples/` into `configs/<slug>.factory.config.json` (gitignored by default).
@@ -44,6 +48,8 @@ npm run dev
 # Or headless server only (no web UI)
 npm run dev:headless
 ```
+
+The UI preserves the filename of an existing product config when saving edits. If you change a config on disk while the server is running, restart the server before editing that product through the UI.
 
 ## 2. Docker Compose (Self-Hosted Container)
 
@@ -71,19 +77,25 @@ docker compose up -d --build
 
 `compose.yaml` binds `127.0.0.1:4317:4317` on the host, persists SQLite and run artifacts in `./data:/app/data`, and mounts `./configs:/app/configs:ro` read-only.
 
+With the default read-only config mount, edit live manifests on the host and restart the container. Live product, board and default route changes through the UI require write access to the config directory.
+
 > **Mounting local checkouts:** If the container will run builds against repositories on the host, mount those checkouts into the container at the same path referenced by `product.checkout` in your manifest (or update `product.checkout` to the container mount path).
 
 ### Headless Docker Mode
 
-To run Infinite Arms Core strictly as a background worker for Trello, Asana, or GitHub Issues without serving the web UI:
+To serve the API without the web UI, run
 
 ```bash
 INFINITE_ARMS_UI=off docker compose up -d --build
 ```
 
+This setting only controls static assets. Run the daemon separately for continuous board polling.
+
 ## 3. Private VPS with VPN or TLS Reverse Proxy + Bearer Token
 
 Never expose port `4317` directly to the public internet.
+
+Setting `INFINITE_ARMS_ALLOW_REMOTE=1` requires a bearer token even when the server binds to loopback behind a proxy. The token must contain at least 24 characters with no whitespace. Static assets and the health check remain public. The web UI prompts for the token and keeps it in memory for the current page. API clients must include the token on every other request, including event streams.
 
 ### Option A: Private VPN (Tailscale / WireGuard)
 
@@ -113,6 +125,10 @@ If you prefer one-shot polling instead of a persistent server, run the daemon CL
 npm run infinite-arms -- daemon --once
 ```
 
+Both `run` and `daemon` default to a dry run. Use `--publish-pr` to request a Draft PR. If both flags are present, `--dry-run` takes precedence. A dry run still executes configured runners and checks, and the daemon can still sync and update the board. Use `--demo` for simulated runs.
+
+The API follows events from CLI and daemon runs when all processes share the same database. Cancel a run in the process that started it.
+
 ## 4. Resend Daily & Weekly Digests
 
 Configure `digest` in your product manifest (`cadences`, valid IANA `timezone`, `toEnv`, `fromEnv`, `replyToEnv`) and set the matching environment variables:
@@ -133,7 +149,10 @@ npm run infinite-arms -- digest <product-slug> --cadence daily --out /tmp/digest
 
 All runtime state lives under `./data`:
 
-- `data/factory.sqlite` — products, cards, run history, activity log, digest outbox
+- `data/factory.sqlite` — live products, cards, run history, activity log, digest outbox
+- `data/factory.demo.sqlite` and `data/demo-configs/` — demo state and product changes
 - `data/runs/<runId>/` — Plan Cards, diffs, verification logs, critic verdicts, PR previews
+
+If you set `FACTORY_DB` explicitly, it overrides the default database path. Use distinct paths for live and demo processes.
 
 Back up `configs/*.factory.config.json` and `data/factory.sqlite` regularly. Never commit `data/` or `configs/*.factory.config.json` to version control.

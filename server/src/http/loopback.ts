@@ -17,15 +17,14 @@ export interface RemoteAccess {
 }
 
 /**
- * Decides whether the server may bind to `host`. Loopback is always allowed.
- * Anything else needs INFINITE_ARMS_ALLOW_REMOTE=1 and an INFINITE_ARMS_API_TOKEN
- * of at least 24 characters; the token then guards every /api route but health.
+ * Remote mode requires a bearer token even when a reverse proxy forwards to
+ * loopback. A non-loopback bind also requires explicit remote mode.
  */
 export function resolveBindPolicy(
   host: string, env: NodeJS.ProcessEnv
 ): { ok: true; remote: RemoteAccess | null } | { ok: false; reason: string } {
-  if (isLoopback(host)) return { ok: true, remote: null };
   if (env.INFINITE_ARMS_ALLOW_REMOTE !== "1") {
+    if (isLoopback(host)) return { ok: true, remote: null };
     return {
       ok: false,
       reason: `Refusing to bind Infinite Arms to non-loopback host "${host}". ` +
@@ -33,10 +32,10 @@ export function resolveBindPolicy(
     };
   }
   const token = env.INFINITE_ARMS_API_TOKEN?.trim() ?? "";
-  if (token.length < MIN_API_TOKEN_LENGTH) {
+  if (token.length < MIN_API_TOKEN_LENGTH || /\s/.test(token)) {
     return {
       ok: false,
-      reason: `Remote access needs INFINITE_ARMS_API_TOKEN with at least ${MIN_API_TOKEN_LENGTH} characters.`
+      reason: `Remote access needs INFINITE_ARMS_API_TOKEN with at least ${MIN_API_TOKEN_LENGTH} characters and no whitespace.`
     };
   }
   return { ok: true, remote: { token } };
@@ -53,7 +52,7 @@ function tokenMatches(expected: string, supplied: string): boolean {
 /** Requires `Authorization: Bearer <token>` on every request it guards. Mount it under /api. */
 export function requireBearer(remote: RemoteAccess): RequestHandler {
   return (req, res, next) => {
-    if (req.path === "/health") {
+    if ((req.method === "GET" || req.method === "HEAD") && req.path === "/health") {
       next();
       return;
     }

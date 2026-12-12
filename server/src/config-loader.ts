@@ -23,22 +23,24 @@ function parseFile(dir: string, name: string, options?: ParseManifestOptions): F
   }
 }
 
-function addUnique(manifests: Map<string, FactoryManifest>, manifest: FactoryManifest, name: string): void {
-  if (manifests.has(manifest.product.slug)) {
-    throw new Error(`Invalid Infinite Arms config "${name}"`, { cause: new Error("Duplicate product slug") });
+function manifestFiles(dir: string, options?: ParseManifestOptions, names?: readonly string[]) {
+  const files = new Map<string, { name: string; manifest: FactoryManifest }>();
+  if (!existsSync(dir)) return files;
+  for (const name of names ?? readdirSync(dir).sort()) {
+    if (!name.endsWith(suffix) || (names && !existsSync(join(dir, name)))) continue;
+    const manifest = parseFile(dir, name, options);
+    const slug = manifest.product.slug;
+    if (files.has(slug)) {
+      throw new Error(`Invalid Infinite Arms config "${name}"`, { cause: new Error("Duplicate product slug") });
+    }
+    files.set(slug, { name, manifest });
   }
-  manifests.set(manifest.product.slug, manifest);
+  return files;
 }
 
 /** Reads every `*.factory.config.json` in a directory. A missing directory has no configs. */
 export function loadManifests(configsDir: string, options?: ParseManifestOptions): FactoryManifest[] {
-  const manifests = new Map<string, FactoryManifest>();
-  if (!existsSync(configsDir)) return [];
-  for (const name of readdirSync(configsDir).sort()) {
-    if (!name.endsWith(suffix)) continue;
-    addUnique(manifests, parseFile(configsDir, name, options), name);
-  }
-  return [...manifests.values()];
+  return [...manifestFiles(configsDir, options).values()].map(({ manifest }) => manifest);
 }
 
 export interface ProductManifestSource {
@@ -60,21 +62,31 @@ export function loadProductManifests(opts: {
   const manifests = loadManifests(opts.configsDir, options);
   if (manifests.length || opts.mode !== "demo") return { manifests, source: "configs" };
 
-  const examples = new Map<string, FactoryManifest>();
-  for (const name of DEMO_EXAMPLE_CONFIGS) {
-    if (!existsSync(join(opts.examplesDir, name))) continue;
-    addUnique(examples, parseFile(opts.examplesDir, name, options), name);
-  }
-  return { manifests: [...examples.values()], source: "examples" };
+  const examples = manifestFiles(opts.examplesDir, options, DEMO_EXAMPLE_CONFIGS);
+  return { manifests: [...examples.values()].map(({ manifest }) => manifest), source: "examples" };
 }
 
-export function saveManifest(configsDir: string, manifest: FactoryManifest): void {
-  const validated = parseManifest(manifest, { allowDemoRoute: manifest.route.builder.provider === "demo" });
+export class ManifestConflictError extends Error {}
+
+export function saveManifest(
+  configsDir: string, manifest: FactoryManifest,
+  options: ParseManifestOptions & { expected?: FactoryManifest | null } = {}
+): void {
+  const validated = parseManifest(manifest, options);
+  const slug = validated.product.slug;
   mkdirSync(configsDir, { recursive: true });
-  const destination = join(configsDir, validated.product.slug + suffix);
+  // The filename is an operator choice. Writing a second copy would prevent a restart.
+  const existing = manifestFiles(configsDir, options).get(slug);
+  const destination = join(configsDir, existing?.name ?? slug + suffix);
+  if (!existing && existsSync(destination)) {
+    throw new ManifestConflictError("Another product uses this config filename. Choose a different slug.");
+  }
+  if (existing && options.expected !== undefined && JSON.stringify(existing.manifest) !== JSON.stringify(options.expected)) {
+    throw new ManifestConflictError("The product config changed on disk. Reload the server before editing it.");
+  }
   const temp = `${destination}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify(validated, null, 2) + "\n", { flag: "wx" });
+    writeFileSync(temp, JSON.stringify(validated, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     renameSync(temp, destination);
   } finally {
     rmSync(temp, { force: true });

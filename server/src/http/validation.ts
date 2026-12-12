@@ -1,4 +1,5 @@
 import { parseManifest, FactoryConfigError, type FactoryManifest } from "@infinite-arms/shared";
+import type { ProviderRegistry } from "../contracts.js";
 import { FactoryHttpError } from "./errors.js";
 
 export function invalidBody(message = "Send a valid request body."): never {
@@ -33,4 +34,18 @@ export function validateManifest(manifest: unknown, allowDemoRoute: boolean): Fa
     if (error instanceof FactoryConfigError) invalidBody(error.message);
     throw error;
   }
+}
+
+/** The product default and per-card overrides have the same builder requirements. */
+export function validateRoute(
+  manifest: FactoryManifest, route: unknown, allowDemoRoute: boolean, providers: ProviderRegistry
+): FactoryManifest {
+  const updated = validateManifest({ ...manifest, route }, allowDemoRoute);
+  if (!allowDemoRoute) {
+    const builder = providers.getHealth(updated.route.builder.provider);
+    if (!builder.supportsWrite) {
+      throw new FactoryHttpError(400, "invalid_route", `${builder.label} cannot edit code, so it cannot be the builder.`);
+    }
+  }
+  return updated;
 }

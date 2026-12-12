@@ -86,6 +86,43 @@ describe("Infinite Arms digest", () => {
     }
   });
 
+  it("captures demo digests locally even with live mail settings", async () => {
+    const store = createStore(":memory:");
+    store.upsertProduct(manifest);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const digest = createDigest(store, { mode: "demo", env: { ...mail, MAIL_TRANSPORT: "resend" } });
+      expect(digest.preview(manifest, "daily").transport).toBe("local");
+      await expect(digest.send(manifest, "daily")).resolves.toMatchObject({ localCapture: true });
+      const remote = createDigest(store, { mode: "demo", env: mail, host: "0.0.0.0" });
+      await expect(remote.send(manifest, "weekly")).rejects.toMatchObject({ code: "mail_not_configured" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("loads history only for visible backlog cards", () => {
+    const store = createStore(":memory:");
+    store.upsertProduct(manifest);
+    try {
+      for (let i = 0; i < 12; i++) {
+        store.createCard({
+          id: `later-${i}`, productSlug: "work", boardId: "global", column: "intake", kind: "bug",
+          priority: "none", title: `Later ${i}`, body: "", paths: [], issue: null, route: manifest.route,
+          labelSync: "not-applicable"
+        });
+      }
+      const history = vi.spyOn(store, "listRunsForCard");
+      const result = createDigest(store, { env: {} }).preview(manifest, "daily");
+      expect(history).toHaveBeenCalledTimes(10);
+      expect(result.markdown).toContain("…and 2 more on the board");
+    } finally {
+      store.close();
+    }
+  });
+
   it("records off, local and Resend attempts and sends clean Resend payloads", async () => {
     const store = createStore(":memory:");
     store.upsertProduct(manifest);

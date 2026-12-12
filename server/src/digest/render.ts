@@ -72,16 +72,18 @@ function pullRequestUrl(value: string | null | undefined, repo: string): string 
 }
 
 export function createDigest(
-  store: FactoryStore, options: { host?: string; env?: NodeJS.ProcessEnv } = {}
+  store: FactoryStore, options: { host?: string; env?: NodeJS.ProcessEnv; mode?: "demo" | "live" } = {}
 ): DigestService {
   const env = options.env ?? process.env;
   const host = options.host ?? env.HOST ?? "127.0.0.1";
+  const demo = (options.mode ?? env.FACTORY_MODE) === "demo";
+  const transportEnv = demo ? { ...env, MAIL_TRANSPORT: "memory" } : env;
 
   function preview(manifest: FactoryManifest, cadence: Cadence, now = new Date()): DigestPreviewResponse {
     const window = digestWindow(now, manifest.digest.timezone, cadence);
     const { productSlug, productName, sections } = content(manifest, window);
     const subject = `${productName} ${cadence} · ${window.endLabel}`;
-    const delivery = selectTransport(manifest, host, env);
+    const delivery = selectTransport(manifest, host, transportEnv);
     const transport = delivery.type === "off" || delivery.type === "resend" ? delivery.type : "local";
     return {
       productSlug, productName, cadence, windowLabel: window.windowLabel, subject,
@@ -117,14 +119,17 @@ export function createDigest(
       return { text: parts.filter(Boolean).join(" · "), url };
     });
 
-    const capped = (items: Array<{ text: string; url?: string }>, max = 10) =>
-      items.length > max ? [...items.slice(0, max), { text: `…and ${items.length - max} more on the board` }] : items;
-
     const recentlyShipped = new Set(activity.filter((entry) => entry.kind === "column_change" && entry.toColumn === "done")
       .map((entry) => entry.cardId));
     const now = cards.filter((card) => card.column !== "done" &&
       (card.column === "in_review" || card.planApproval === "pending"));
     const nowIds = new Set(now.map(({ id }) => id));
+
+    // Cap before loading run history for backlog cards that will not be shown.
+    const backlog = cards.filter((card) =>
+      (card.column === "intake" || card.column === "ready") && !nowIds.has(card.id));
+    const later = describe(backlog.slice(0, 10));
+    if (backlog.length > later.length) later.push({ text: `…and ${backlog.length - later.length} more on the board`, url: undefined });
 
     const sections: DigestSection[] = [
       { heading: "Now", note: "Waiting on your approval or in review.", items: describe(now) },
@@ -132,8 +137,7 @@ export function createDigest(
         items: describe(cards.filter((card) => card.column === "building" && !nowIds.has(card.id))) },
       { heading: "Shipped", note: "Finished in this window.", items: describe(cards.filter((card) => card.column === "done" &&
         (recentlyShipped.has(card.id) || inWindow(card.updatedAt)))) },
-      { heading: "Later", note: "Intake and backlog.", items: capped(describe(cards.filter((card) =>
-        (card.column === "intake" || card.column === "ready") && !nowIds.has(card.id)))) }
+      { heading: "Later", note: "Intake and backlog.", items: later }
     ];
     return { productSlug, productName: plain(manifest.product.name), sections };
   }
@@ -142,7 +146,7 @@ export function createDigest(
     preview,
     async send(manifest, cadence, now) {
       const message = preview(manifest, cadence, now);
-      const delivery = selectTransport(manifest, host, env);
+      const delivery = selectTransport(manifest, host, transportEnv);
       const outbox = { productSlug: manifest.product.slug, cadence, markdown: message.markdown };
       if (delivery.type === "off") {
         store.recordOutbox({ ...outbox, status: "not_configured", detail: delivery.detail });

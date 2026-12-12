@@ -1,23 +1,15 @@
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createBoardAdapter } from "./boards/index.js";
-import { loadProductManifests } from "./config-loader.js";
-import { createDigest } from "./digest/render.js";
-import { createGithub } from "./github/gateway.js";
+import { openRuntime } from "./runtime.js";
 import { createHttp } from "./http/app.js";
 import { resolveBindPolicy } from "./http/loopback.js";
 import { endAllRunStreams } from "./http/runs.js";
-import { createOrchestrator } from "./orchestrator/run.js";
-import { createProviders } from "./providers/registry.js";
-import { createStore } from "./store/db.js";
 
 const SHUTDOWN_GRACE_MS = 10_000;
 
 async function main(): Promise<void> {
-  const root = fileURLToPath(new URL("../../", import.meta.url));
   const host = process.env.HOST?.trim() || "127.0.0.1";
   const port = Number(process.env.PORT ?? 4317);
-  const mode = process.env.FACTORY_MODE === "demo" ? "demo" : "live";
   const serveUi = process.env.INFINITE_ARMS_UI?.trim().toLowerCase() !== "off";
 
   const bind = resolveBindPolicy(host, process.env);
@@ -27,30 +19,23 @@ async function main(): Promise<void> {
     return;
   }
 
-  const configsDir = join(root, "configs");
-  const { manifests, source } = loadProductManifests({ configsDir, examplesDir: join(root, "examples"), mode });
-  const defaultDb = mode === "demo" ? "factory.demo.sqlite" : "factory.sqlite";
-  const store = createStore(process.env.FACTORY_DB ?? join(root, "data", defaultDb));
-  const github = createGithub(store, { mode, recordLabelCreate: store.recordLabelCreate });
-  for (const manifest of manifests) {
-    store.upsertProduct(manifest);
-    // Demo seeds come from the demo GitHub gateway; external boards are never called in demo mode.
-    if (mode === "demo") {
-      const external = manifest.board.adapter === "trello" || manifest.board.adapter === "asana";
-      if (external || manifest.board.adapter === "github-issues") await github.syncProduct(manifest);
-      else await createBoardAdapter(manifest, { store, github }).syncCards(manifest);
+  const runtime = openRuntime();
+  const { store, github, orchestrator, mode, manifests } = runtime;
+  if (mode === "demo") {
+    try {
+      for (const manifest of manifests) {
+        await createBoardAdapter(manifest, { store, github }).syncCards(manifest);
+      }
+    } catch (error) {
+      store.close();
+      throw error;
     }
   }
-  if (source === "examples") {
-    console.info(`No configs/*.factory.config.json found; demo mode loaded ${manifests.length} bundled example product(s) in memory.`);
+  if (runtime.source === "examples") {
+    console.info("No operator configs found. Demo mode loaded the bundled examples.");
   }
-
-  const providers = createProviders();
-  const orchestrator = createOrchestrator({ store, github, providers });
-  const digest = createDigest(store, { host });
   const app = createHttp({
-    store, github, providers, orchestrator, digest, configsDir,
-    webDist: join(root, "web", "dist"), serveUi, remote: bind.remote
+    ...runtime, webDist: join(runtime.root, "web", "dist"), serveUi, remote: bind.remote
   });
   const server = app.listen(port, host, () => {
     const address = server.address();
