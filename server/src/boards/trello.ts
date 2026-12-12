@@ -1,8 +1,9 @@
 import { COLUMN_IDS, type Card, type FactoryManifest } from "@infinite-arms/shared";
+import { checkExternalApproval, type BoardAction } from "./approval.js";
 import type { FactoryStore } from "../contracts.js";
 import {
-  boardPath, externalCardId, isApprovalComment, normalize, NO_APPROVERS, NOT_APPROVED, planComment,
-  readJson, rejected, remoteRequest, resolveColumn, resultComment, trackExternalCards,
+  boardPath, externalCardId, planComment,
+  readJson, remoteRequest, resolveColumn, resultComment, trackExternalCards,
   type ExternalBoardAdapter, type RemoteBoardOptions
 } from "./external.js";
 
@@ -63,45 +64,28 @@ export function createTrelloBoardAdapter(store: FactoryStore, options: RemoteBoa
       }), openCards.length);
     },
     async postPlanCard(_manifest, card, markdown) {
-      await comment(card, planComment(markdown, env));
+      await comment(card, planComment(markdown, env, card.planRunId));
     },
-    async checkApproval(manifest, card) {
-      const approvers = new Set(manifest.board.approvers.map(normalize).filter(Boolean));
-      if (!approvers.size) return rejected(NO_APPROVERS);
-      const id = externalCardId(card, "trello");
-      if (!id) return rejected("Card has no Trello ID.");
-      const path = `/cards/${encodeURIComponent(id)}/actions`;
-      const actions = await readJson<TrelloAction[]>("Trello", await request(path, "GET", {
-        filter: "updateCard:idList,updateCard:name,updateCard:desc,commentCard", limit: "25"
-      }));
-      // Trello returns actions newest-first. Only consider actions that occurred
-      // strictly after the latest content edit or posted Plan Card marker.
-      const recent: TrelloAction[] = [];
-      for (const action of actions) {
-        const isContentEdit =
-          action.type === "updateCard" &&
-          (action.data?.old?.name !== undefined || action.data?.old?.desc !== undefined);
-        const isPlanPost =
-          action.type === "commentCard" &&
-          typeof action.data?.text === "string" &&
-          action.data.text.includes("<!-- infinite-arms:plan -->");
-        if (isContentEdit || isPlanPost) break;
-        recent.push(action);
-      }
-      const allowed = recent.filter((action) => {
-        const username = action.memberCreator?.username;
-        return username && approvers.has(normalize(username));
+    checkApproval(manifest, card) {
+      return checkExternalApproval(store, manifest, card, {
+        source: "Trello",
+        readyId: async () => resolveColumn(manifest, "ready", await lists(manifest)),
+        async actions() {
+          const id = externalCardId(card, "trello");
+          if (!id) return [];
+          const path = `/cards/${encodeURIComponent(id)}/actions`;
+          const actions = await readJson<TrelloAction[]>("Trello", await request(path, "GET", {
+            filter: "updateCard:idList,updateCard:name,updateCard:desc,commentCard", limit: "25"
+          }));
+          return actions.flatMap<BoardAction>(({ type, data, memberCreator }) => {
+            const identities = [memberCreator?.username];
+            if (type === "commentCard") return [{ kind: "comment", text: data?.text ?? "", identities }];
+            if (type !== "updateCard") return [];
+            if (data?.old?.name !== undefined || data?.old?.desc !== undefined) return [{ kind: "edit" }];
+            return [{ kind: "move", destination: data?.listAfter?.id, identities }];
+          });
+        }
       });
-      const approval = allowed.find((action) => action.type === "commentCard" && isApprovalComment(action.data?.text));
-      if (approval) return { approved: true, approver: approval.memberCreator!.username!, reason: "Approved in a Trello comment." };
-
-      const moves = allowed.filter((action) => action.type === "updateCard" && action.data?.listAfter?.id);
-      if (moves.length) {
-        const ready = resolveColumn(manifest, "ready", await lists(manifest));
-        const move = moves.find((action) => action.data?.listAfter?.id === ready);
-        if (move) return { approved: true, approver: move.memberCreator!.username!, reason: "Moved to Ready by a Trello approver." };
-      }
-      return rejected(NOT_APPROVED);
     },
     async moveCard(manifest, card, column) {
       const id = externalCardId(card, "trello");

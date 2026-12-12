@@ -14,6 +14,11 @@ export interface BoardAdapterDeps extends RemoteBoardOptions {
 export function createBoardAdapter(
   manifest: FactoryManifest, deps: BoardAdapterDeps
 ): BoardAdapter & Partial<Pick<ExternalBoardAdapter, "hasSyncedCard">> {
+  // All entry points share the same demo policy. External examples use the
+  // in-memory issue feed, even if real board credentials happen to be set.
+  if (deps.github.mode === "demo" && manifest.board.adapter !== "builtin") {
+    return createGithubIssuesBoardAdapter(deps.store, deps.github);
+  }
   switch (manifest.board.adapter) {
     case "builtin": return createBuiltinBoardAdapter(deps.store);
     case "github-issues": return createGithubIssuesBoardAdapter(deps.store, deps.github);

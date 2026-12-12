@@ -83,7 +83,9 @@ function trelloRemote() {
         controls.failNextComment = false;
         return new Response("sensitive remote error body", { status: 503 });
       }
-      comments.push(JSON.parse(String(init.body)).text);
+      const text = JSON.parse(String(init.body)).text;
+      comments.push(text);
+      actions.unshift(trelloComment("factory", text));
       return Response.json({});
     }
     if (url.pathname === "/1/cards/card-7" && init?.method === "PUT") {
@@ -127,7 +129,9 @@ function asanaRemote() {
       return Response.json({ data });
     }
     if (path === "/tasks/task-7/stories" && init?.method === "POST") {
-      comments.push(JSON.parse(String(init.body)).data.text);
+      const text = JSON.parse(String(init.body)).data.text;
+      comments.push(text);
+      stories.push({ resource_subtype: "comment_added", created_by: { gid: "factory" }, text });
       return Response.json({ data: {} }, { status: 201 });
     }
     if (path === "/sections/review/addTask" && init?.method === "POST") {
@@ -177,6 +181,16 @@ describe("local and GitHub Issues boards", () => {
     });
     expect(await adapter.checkApproval(manifest, ready)).toMatchObject({ approved: false });
     expect(await adapter.checkApproval(manifest, { ...ready, planApproval: "approved" })).toMatchObject({ approved: true });
+  });
+
+  it.each(["trello", "asana"] as const)("routes %s to the issue simulator in demo mode", async (kind) => {
+    const manifest = provision(manifestFor(kind));
+    const github = { ...gateway(), mode: "demo" as const };
+    const fetchImpl = vi.fn<typeof fetch>();
+    const adapter = createBoardAdapter(manifest, { store, github, fetchImpl, env });
+    await adapter.syncCards(manifest);
+    expect(github.syncProduct).toHaveBeenCalledWith(manifest);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("delegates GitHub sync and permitted moves, and records results locally", async () => {
@@ -254,20 +268,25 @@ describe("Trello board", () => {
     const adapter = createTrelloBoardAdapter(store, { env, fetchImpl: remote.fetchImpl });
     await adapter.syncCards(manifest);
     const card = firstCard(manifest);
-    remote.actions.push(
+    manifest.rules.requirePlanApproval = false;
+    remote.actions.unshift(
       trelloComment("visitor", "/approve"),
       trelloComment("review-owner", "approved last week"),
       { type: "updateCard", memberCreator: { username: "visitor", fullName: "review-owner" }, data: { listAfter: { id: "ready" } } },
       { type: "updateCard", memberCreator: { username: "review-owner" }, data: { listAfter: { id: "review", name: "Approved" } } }
     );
     expect(await adapter.checkApproval(manifest, card)).toMatchObject({ approved: false });
-    remote.actions.push(trelloComment("REVIEW-OWNER", "/approve please"));
+    remote.actions.unshift(trelloComment("REVIEW-OWNER", "/approve please"));
     expect(await adapter.checkApproval(manifest, card)).toMatchObject({ approved: true, approver: "REVIEW-OWNER" });
-    remote.actions.pop();
-    remote.actions.push({
+    remote.actions.shift();
+    remote.actions.unshift({
       type: "updateCard", memberCreator: { username: "Review-Owner" }, data: { listAfter: { id: "ready" } }
     });
     expect(await adapter.checkApproval(manifest, card)).toMatchObject({ approved: true, approver: "Review-Owner" });
+    remote.actions.unshift({
+      type: "updateCard", memberCreator: { username: "visitor" }, data: { listAfter: { id: "ready" } }
+    });
+    expect(await adapter.checkApproval(manifest, card)).toMatchObject({ approved: false });
 
     remote.fetchImpl.mockClear();
     const closed = { ...manifest, board: { ...manifest.board, approvers: [] } };
@@ -320,6 +339,7 @@ describe("Asana board", () => {
     const adapter = createAsanaBoardAdapter(store, { env, fetchImpl: remote.fetchImpl });
     await adapter.syncCards(manifest);
     const card = firstCard(manifest);
+    manifest.rules.requirePlanApproval = false;
     remote.stories.push(
       { resource_subtype: "comment_added", text: "/approve", created_by: { gid: "902", name: "owner@example.com" } },
       { resource_subtype: "section_changed", text: 'Moved to "Approved"', new_section: { gid: "review" }, created_by: { gid: "901" } },
@@ -343,7 +363,7 @@ describe("Asana board", () => {
   });
 });
 
-function orchestratorForTest(): Orchestrator {
+function orchestratorForTest(buildStatuses: Run["status"][] = [], planStatuses: Run["status"][] = []): Orchestrator {
   const listeners = new Map<string, (event: RunEventRecord) => void>();
   let sequence = 0;
   return {
@@ -359,12 +379,13 @@ function orchestratorForTest(): Orchestrator {
         prUrl: null, startedAt: createdAt, createdAt, finishedAt: null
       });
       setImmediate(() => {
-        const status = mode === "plan" ? "planned" : "pr_ready";
+        const status = mode === "plan" ? planStatuses.shift() ?? "planned" : buildStatuses.shift() ?? "pr_ready";
         store.updateRun(run.id, {
           status, finishedAt: new Date().toISOString(),
-          ...(mode === "build" && { verdict: "PASS", prUrl: options?.publishPr ? result.prUrl : null })
+          ...(status === "pr_ready" && { verdict: "PASS", prUrl: options?.publishPr ? result.prUrl : null })
         });
-        if (mode === "plan") store.updateCard(cardId, { planApproval: "pending" });
+        if (status === "planned") store.updateCard(cardId, { planApproval: "pending", planRunId: run.id });
+        else if (mode === "build" && status !== "pr_ready") store.updateCard(cardId, { planApproval: "pending" });
         const event = store.appendRunEvent(run.id, "done", { status });
         listeners.get(run.id)?.(event);
       });
@@ -380,12 +401,17 @@ function orchestratorForTest(): Orchestrator {
   };
 }
 
+function trelloDaemon(statuses: Run["status"][] = [], planStatuses: Run["status"][] = []) {
+  const manifest = provision(manifestFor("trello"));
+  const remote = trelloRemote();
+  const orchestrator = orchestratorForTest(statuses, planStatuses);
+  const deps = { manifests: [manifest], store, github: gateway(), orchestrator, env, fetchImpl: remote.fetchImpl };
+  return { manifest, remote, orchestrator, deps };
+}
+
 describe("headless daemon", () => {
   it("plans intake, rejects a visitor despite local approval, builds after remote approval, and posts the result", async () => {
-    const manifest = provision(manifestFor("trello"));
-    const remote = trelloRemote();
-    const orchestrator = orchestratorForTest();
-    const deps = { manifests: [manifest], store, github: gateway(), orchestrator, env, fetchImpl: remote.fetchImpl };
+    const { manifest, remote, orchestrator, deps } = trelloDaemon();
 
     expect(await runDaemonTick(deps)).toEqual({ synced: 1, planned: 1, built: 0, skipped: 0, errors: [] });
     const card = firstCard(manifest);
@@ -394,13 +420,13 @@ describe("headless daemon", () => {
     expect(orchestrator.startRun).toHaveBeenCalledTimes(1);
 
     remote.card.idList = "ready";
-    remote.actions.push(trelloComment("visitor", "/approve"));
+    remote.actions.unshift(trelloComment("visitor", "/approve"));
     store.updateCard(card.id, { planApproval: "approved" });
     expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
     expect(orchestrator.startRun).toHaveBeenCalledTimes(1);
 
     store.updateCard(card.id, { planApproval: "pending" });
-    remote.actions.push(trelloComment("review-owner", "/approve"));
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
     expect(await runDaemonTick(deps)).toMatchObject({ built: 1, errors: [] });
     expect(orchestrator.startRun).toHaveBeenLastCalledWith(card.id, { mode: "build", dryRun: true, publishPr: false });
     expect(store.getCard(card.id)).toMatchObject({ planApproval: "approved", column: "in_review" });
@@ -412,11 +438,123 @@ describe("headless daemon", () => {
     expect(remote.comments).toHaveLength(2);
   });
 
-  it("retries failed board deliveries without rerunning work and requires both publishing flags", async () => {
+  it("stops polling a failed planner until the Intake request changes", async () => {
+    const { remote, orchestrator, deps } = trelloDaemon([], ["failed"]);
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 0, errors: [expect.stringContaining("Plan failed")] });
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 0, skipped: 1, errors: [] });
+    expect(orchestrator.startRun).toHaveBeenCalledTimes(1);
+    remote.card.desc = "Try a shorter message.";
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 1, errors: [] });
+    expect(remote.comments).toHaveLength(1);
+  });
+
+  it("delivers a manually retried Intake plan once and accepts approval of the new plan", async () => {
+    const { manifest, remote, orchestrator, deps } = trelloDaemon([], ["blocked"]);
+    await runDaemonTick(deps);
+    await orchestrator.startRun(firstCard(manifest).id, { mode: "plan" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 1, errors: [] });
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 0, errors: [] });
+    expect(remote.comments).toHaveLength(1);
+    remote.card.idList = "ready";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 1, errors: [] });
+  });
+
+  it("rejects Ready cards with missing or superseded plans, even with a trusted approval", async () => {
+    const { manifest, remote, orchestrator, deps } = trelloDaemon();
+    remote.card.idList = "ready";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
+    expect(firstCard(manifest).planApproval).toBe("none");
+
+    remote.card.idList = "requests";
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 1 });
+    remote.card.idList = "ready";
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
+    remote.actions.unshift(trelloComment("factory", "<!-- infinite-arms:plan=other -->"));
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
+    expect(orchestrator.startRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the latest Asana transition and the current plan across story pages", async () => {
+    const manifest = provision(manifestFor("asana", ["901"]));
+    const remote = asanaRemote();
+    const orchestrator = orchestratorForTest();
+    const deps = { manifests: [manifest], store, github: gateway(), orchestrator, env, fetchImpl: remote.fetchImpl };
+    expect(await runDaemonTick(deps)).toMatchObject({ planned: 1 });
+    remote.state.section = "ready";
+    const move = (gid: string) => ({ resource_subtype: "section_changed", new_section: { gid: "ready" }, created_by: { gid } });
+    remote.stories.push(move("901"), move("902"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
+    remote.stories.push(move("901"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 1, errors: [] });
+    expect(remote.state.section).toBe("review");
+  });
+
+  it("does not resurrect a stale plan when retrying delivery after a card edit", async () => {
+    const { manifest, remote, deps } = trelloDaemon();
+    remote.controls.failNextComment = true;
+    expect((await runDaemonTick(deps)).errors).toHaveLength(1);
+    remote.card.idList = "ready";
+    remote.card.desc = "Replace the entire workflow.";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, planned: 0, skipped: 1 });
+    expect(remote.comments).toHaveLength(0);
+    expect(firstCard(manifest)).toMatchObject({ planRunId: null, planApproval: "none" });
+  });
+
+  it("does not attach a delayed build result to a repurposed card", async () => {
+    const { remote, orchestrator, deps } = trelloDaemon();
+    await runDaemonTick(deps);
+    remote.card.idList = "ready";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    remote.controls.failNextComment = true;
+    expect((await runDaemonTick(deps)).errors).toHaveLength(1);
+    remote.card.name = "Completely different request";
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, errors: [expect.stringContaining("Skipped stale")] });
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, errors: [] });
+    expect(remote.comments).toHaveLength(1);
+    expect(orchestrator.startRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates approval if the local request changes while reading history", async () => {
     const manifest = provision(manifestFor("trello"));
     const remote = trelloRemote();
     const orchestrator = orchestratorForTest();
-    const deps = { manifests: [manifest], store, github: gateway(), orchestrator, env, fetchImpl: remote.fetchImpl };
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith("/actions")) {
+        store.updateCard(firstCard(manifest).id, { title: "New request" });
+      }
+      return remote.fetchImpl(input, init);
+    };
+    const deps = { manifests: [manifest], store, github: gateway(), orchestrator, env, fetchImpl };
+    await runDaemonTick(deps);
+    remote.card.idList = "ready";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1 });
+    expect(firstCard(manifest)).toMatchObject({ title: "New request", planRunId: null, planApproval: "none" });
+  });
+
+  it.each(["blocked", "failed"] as const)("requires fresh approval after a %s build and only moves successful work", async (status) => {
+    const { remote, orchestrator, deps } = trelloDaemon([status, "pr_ready"]);
+    await runDaemonTick(deps);
+    remote.card.idList = "ready";
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, errors: [expect.stringContaining(status)] });
+    expect(remote.card.idList).toBe("ready");
+    expect(remote.comments[1]).toContain(`Build status: ${status}`);
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 0, skipped: 1, errors: [] });
+    expect(orchestrator.startRun).toHaveBeenCalledTimes(2);
+    remote.actions.unshift(trelloComment("review-owner", "/approve"));
+    expect(await runDaemonTick(deps)).toMatchObject({ built: 1, errors: [] });
+    expect(remote.card.idList).toBe("review");
+    expect(orchestrator.startRun).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries failed board deliveries without rerunning work and requires both publishing flags", async () => {
+    const { manifest, remote, orchestrator, deps } = trelloDaemon();
 
     remote.controls.failNextComment = true;
     const failedPlan = await runDaemonTick(deps);
@@ -427,12 +565,13 @@ describe("headless daemon", () => {
     expect(orchestrator.startRun).toHaveBeenCalledTimes(1);
 
     remote.card.idList = "ready";
-    remote.actions.push(trelloComment("review-owner", "approve"));
+    remote.actions.unshift(trelloComment("review-owner", "approve"));
     remote.controls.failNextComment = true;
     expect(await runDaemonTick({ ...deps, publishPr: true, dryRun: false })).toMatchObject({ built: 0 });
     expect(orchestrator.startRun).toHaveBeenLastCalledWith(firstCard(manifest).id, { mode: "build", dryRun: false, publishPr: true });
     expect(await runDaemonTick(deps)).toMatchObject({ built: 1, errors: [] });
     expect(remote.comments[1]).toContain(result.prUrl);
+    expect(remote.fetchImpl.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
     expect(orchestrator.startRun).toHaveBeenCalledTimes(2);
   });
 

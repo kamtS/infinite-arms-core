@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import type { Card, FactoryManifest, LabelSyncState } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, GithubIssueRemote } from "../contracts.js";
 import { FactoryHttpError } from "../http/errors.js";
+import { GithubClient, GithubStatusError } from "./client.js";
 import { applyLabels, type LabelClient } from "./labels.js";
 import { cardMarker, publishedBody, syncProduct, toIssueLink } from "./sync.js";
 
@@ -16,16 +16,11 @@ interface RawIssue {
   pull_request?: unknown;
 }
 type RawLabel = { name: string };
-type GitHubMethod = "GET" | "POST";
 
 interface GatewayOptions {
   mode?: GithubGateway["mode"];
   env?: NodeJS.ProcessEnv;
   recordLabelCreate?: (slug: string, name: string) => void;
-}
-
-class GithubStatusError extends Error {
-  constructor(readonly status: number) { super(`GitHub returned ${status}`); }
 }
 
 function githubError(error: unknown): FactoryHttpError {
@@ -49,49 +44,10 @@ class LiveGithubGateway implements GithubGateway {
   readonly mode = "live";
   private readonly publishing = new Map<string, ReturnType<GithubGateway["publishCard"]>>();
 
-  constructor(private readonly store: FactoryStore, private readonly options: GatewayOptions) {}
+  private readonly client: GithubClient;
 
-  private token(): string | undefined {
-    const env = this.options.env ?? process.env;
-    return env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
-  }
-
-  private async request<T>(path: string, method: GitHubMethod = "GET", body?: object): Promise<T> {
-    const token = this.token();
-    if (token) {
-      const response = await fetch(`https://api.github.com/${path}`, {
-        method,
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
-          "x-github-api-version": "2022-11-28",
-          ...(body ? { "content-type": "application/json" } : {})
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(10_000)
-      });
-      if (!response.ok) throw new GithubStatusError(response.status);
-      return await response.json() as T;
-    }
-    try {
-      const args = ["api", path];
-      if (body) args.push("--method", method, "--input", "-");
-      const sourceEnv = this.options.env ?? process.env;
-      const ghEnv: NodeJS.ProcessEnv = {};
-      for (const key of ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_HOST"]) {
-        if (sourceEnv[key] !== undefined) ghEnv[key] = sourceEnv[key];
-      }
-      return JSON.parse(execFileSync("gh", args, {
-        shell: false, timeout: 10_000, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-        env: ghEnv, input: body ? JSON.stringify(body) : undefined,
-        stdio: ["pipe", "pipe", "pipe"]
-      })) as T;
-    } catch (error) {
-      const stderr = (error as { stderr?: string }).stderr;
-      const status = typeof stderr === "string" ? /\(HTTP (\d{3})\)/.exec(stderr)?.[1] : null;
-      if (status) throw new GithubStatusError(Number(status));
-      throw error;
-    }
+  constructor(private readonly store: FactoryStore, private readonly options: GatewayOptions) {
+    this.client = new GithubClient(options.env ?? process.env);
   }
 
   private repoPath(manifest: FactoryManifest): string {
@@ -106,7 +62,7 @@ class LiveGithubGateway implements GithubGateway {
     const items: T[] = [];
     for (let page = 1; ; page++) {
       const url = `${endpoint}?state=${state}&per_page=100${page === 1 ? "" : `&page=${page}`}`;
-      const batch = await this.request<T[]>(url);
+      const batch = await this.client.request<T[]>(url);
       const match = stop && batch.find(stop);
       if (match) return [match];
       if (!stop) items.push(...batch);
@@ -119,7 +75,7 @@ class LiveGithubGateway implements GithubGateway {
       const entries = await this.listPages<RawIssue>(`${this.repoPath(manifest)}/issues`, "open");
       return {
         issues: entries.filter((item) => !("pull_request" in item)).map(fromGithub),
-        source: this.token() ? "github_api" : "gh_cli"
+        source: this.client.source
       };
     } catch (error) {
       throw githubError(error);
@@ -135,7 +91,7 @@ class LiveGithubGateway implements GithubGateway {
     return {
       exists: async (name) => {
         try {
-          await this.request(`${repo}/labels/${encodeURIComponent(name)}`);
+          await this.client.request(`${repo}/labels/${encodeURIComponent(name)}`);
           return true;
         } catch (error) {
           if (error instanceof GithubStatusError && error.status === 404) return false;
@@ -144,7 +100,7 @@ class LiveGithubGateway implements GithubGateway {
       },
       create: async (name) => {
         try {
-          await this.request(`${repo}/labels`, "POST", { name, color: "1f4d3a" });
+          await this.client.request(`${repo}/labels`, "POST", { name, color: "1f4d3a" });
         } catch (error) {
           // A concurrent request may have created the same label.
           if (!(error instanceof GithubStatusError && error.status === 422 && await this.labels(manifest).exists(name))) {
@@ -155,7 +111,7 @@ class LiveGithubGateway implements GithubGateway {
         this.options.recordLabelCreate?.(manifest.product.slug, name);
       },
       add: async (number, labels) => {
-        const result = await this.request<RawLabel[]>(`${repo}/issues/${number}/labels`, "POST", { labels });
+        const result = await this.client.request<RawLabel[]>(`${repo}/issues/${number}/labels`, "POST", { labels });
         return result.map(({ name }) => name);
       }
     };
@@ -192,9 +148,9 @@ class LiveGithubGateway implements GithubGateway {
         const endpoint = `${this.repoPath(manifest)}/issues`;
         const marker = cardMarker(card.id);
         const [existing] = await this.listPages<RawIssue>(endpoint, "all", (item) =>
-          !("pull_request" in item) && !!item.body?.includes(marker)
+          !("pull_request" in item) && !!item.body?.startsWith(marker)
         );
-        const item = existing ?? await this.request<RawIssue>(endpoint, "POST", { title: card.title, body: publishedBody(card) });
+        const item = existing ?? await this.client.request<RawIssue>(endpoint, "POST", { title: card.title, body: publishedBody(card) });
         issue = toIssueLink(fromGithub(item));
       }
       if (manifest.github.labelPolicy === "read-only") return { issue, labelSync: "read-only" };
@@ -210,8 +166,8 @@ class LiveGithubGateway implements GithubGateway {
     try {
       const pulls = await this.listPages<{ head: { ref: string } }>(`${this.repoPath(manifest)}/pulls`, "open");
       return pulls.filter((item) => item.head.ref.startsWith("factory/")).length;
-    } catch {
-      return 0;
+    } catch (error) {
+      throw githubError(error);
     }
   }
 }
@@ -263,7 +219,7 @@ export class DemoGithubGateway implements GithubGateway {
     const labelSync = await this.syncCardLabels(manifest, card);
     if (card.issue) return { issue: card.issue, labelSync };
     const issues = this.repoIssues(manifest);
-    const existing = issues.find((item) => item.body.includes(cardMarker(card.id)));
+    const existing = issues.find((item) => item.body.startsWith(cardMarker(card.id)));
     if (existing) return { issue: toIssueLink(existing), labelSync };
     const savedNumbers = this.store.listCards(manifest.product.slug).map((item) => item.issue?.number ?? 0);
     const number = Math.max(100, ...issues.map((item) => item.number), ...savedNumbers) + 1;

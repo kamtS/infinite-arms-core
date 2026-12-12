@@ -1,8 +1,9 @@
 import { COLUMN_IDS, type Card, type FactoryManifest } from "@infinite-arms/shared";
+import { checkExternalApproval, type BoardAction } from "./approval.js";
 import type { FactoryStore } from "../contracts.js";
 import {
-  boardPath, externalCardId, isApprovalComment, normalize, NO_APPROVERS, NOT_APPROVED, planComment,
-  readJson, rejected, remoteRequest, resolveColumn, resultComment, trackExternalCards,
+  boardPath, externalCardId, planComment,
+  readJson, remoteRequest, resolveColumn, resultComment, trackExternalCards,
   type ExternalBoardAdapter, type RemoteBoardOptions, type RemoteCard
 } from "./external.js";
 
@@ -86,45 +87,32 @@ export function createAsanaBoardAdapter(store: FactoryStore, options: RemoteBoar
       return cards.sync(manifest, [...remoteCards.values()], openTasks.size);
     },
     async postPlanCard(_manifest, card, markdown) {
-      await story(card, planComment(markdown, env));
+      await story(card, planComment(markdown, env, card.planRunId));
     },
-    async checkApproval(manifest, card) {
-      const approvers = new Set(manifest.board.approvers.map(normalize).filter(Boolean));
-      if (!approvers.size) return rejected(NO_APPROVERS);
-      const id = externalCardId(card, "asana");
-      if (!id) return rejected("Card has no Asana task GID.");
-      const stories = await collection<AsanaStory>(
-        `/tasks/${encodeURIComponent(id)}/stories`,
-        "type,text,created_by.email,created_by.gid,created_by.name,resource_subtype,new_section.gid"
-      );
-      // Asana returns stories oldest-first. Only consider stories after the latest
-      // task title/description edit or posted Plan Card marker.
-      let cutoff = -1;
-      for (let i = 0; i < stories.length; i += 1) {
-        const entry = stories[i]!;
-        const isEdit = entry.resource_subtype === "description_changed" || entry.resource_subtype === "name_changed";
-        const isPlanPost = typeof entry.text === "string" && entry.text.includes("<!-- infinite-arms:plan -->");
-        if (isEdit || isPlanPost) cutoff = i;
-      }
-      const recentStories = stories.slice(cutoff + 1);
-      const allowed = recentStories.flatMap((entry) => {
-        const approver = [entry.created_by?.email, entry.created_by?.gid]
-          .find((identity) => typeof identity === "string" && approvers.has(normalize(identity)));
-        return approver ? [{ entry, approver }] : [];
+    checkApproval(manifest, card) {
+      return checkExternalApproval(store, manifest, card, {
+        source: "Asana",
+        readyId: async () => resolveColumn(manifest, "ready", await sections(manifest)),
+        async actions() {
+          const id = externalCardId(card, "asana");
+          if (!id) return [];
+          const stories = await collection<AsanaStory>(
+            `/tasks/${encodeURIComponent(id)}/stories`,
+            "type,text,created_by.email,created_by.gid,resource_subtype,new_section.gid"
+          );
+          // Asana returns stories oldest-first, including across pages.
+          return stories.reverse().flatMap<BoardAction>((entry) => {
+            const identities = [entry.created_by?.email, entry.created_by?.gid];
+            const subtype = entry.resource_subtype;
+            if (subtype === "description_changed" || subtype === "name_changed") return [{ kind: "edit" }];
+            if (subtype === "section_changed") return [{ kind: "move", destination: entry.new_section?.gid, identities }];
+            if (subtype === "comment_added" || (!subtype && entry.type === "comment")) {
+              return [{ kind: "comment", text: entry.text ?? "", identities }];
+            }
+            return [];
+          });
+        }
       });
-      const comment = allowed.find(({ entry }) => (
-        (entry.resource_subtype === "comment_added" || (!entry.resource_subtype && entry.type === "comment"))
-        && isApprovalComment(entry.text)
-      ));
-      if (comment) return { approved: true, approver: comment.approver, reason: "Approved in an Asana comment." };
-
-      const moves = allowed.filter(({ entry }) => entry.resource_subtype === "section_changed" && entry.new_section?.gid);
-      if (moves.length) {
-        const ready = resolveColumn(manifest, "ready", await sections(manifest));
-        const move = moves.find(({ entry }) => entry.new_section?.gid === ready);
-        if (move) return { approved: true, approver: move.approver, reason: "Moved to Ready by an Asana approver." };
-      }
-      return rejected(NOT_APPROVED);
     },
     async moveCard(manifest, card, column) {
       const task = externalCardId(card, "asana");
