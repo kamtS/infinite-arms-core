@@ -6,7 +6,7 @@ import { runClaude } from "./claude.js";
 import { runCodex } from "./codex.js";
 import { runCursor } from "./cursor.js";
 import { runDemo } from "./demo.js";
-import { discoverProviders } from "./discover.js";
+import { discoverProviders, discoverProvidersAsync } from "./discover.js";
 import { runTfcode } from "./tfcode.js";
 import { blockedResult, type ProviderAdapter } from "./types.js";
 
@@ -34,11 +34,21 @@ export function createProviders(
 ): ProviderRegistry {
   const ttl = options.cacheTtlMs ?? 30_000;
   let cache: { at: number; rows: ProviderHealth[] } | null = null;
+  let refreshing = false;
 
   const discover = (): ProviderHealth[] => {
     const now = Date.now();
-    if (!cache || now - cache.at > ttl) {
-      cache = { at: now, rows: discoverProviders(env) };
+    const expired = !cache || now - cache.at > ttl;
+    if (!cache) {
+      cache = { at: now, rows: discoverProviders(env, { probeVersions: false }) };
+    }
+    if (expired && !refreshing) {
+      refreshing = true;
+      void discoverProvidersAsync(env).then((rows) => {
+        cache = { at: Date.now(), rows };
+      }).catch(() => {
+        // Keep the last snapshot if a refresh fails.
+      }).finally(() => { refreshing = false; });
     }
     return cache.rows.map((row) => ({ ...row }));
   };

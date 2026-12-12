@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import type { ProviderHealth, ProviderId } from "@infinite-arms/shared";
 import { sanitizeOutput, scrubEnv } from "./cli.js";
 
@@ -152,6 +152,29 @@ function probeVersion(bin: string, spec: CliProviderSpec, env: NodeJS.ProcessEnv
 export interface DiscoverOptions {
   /** Skip the `--version` probe (useful for fast health checks). */
   probeVersions?: boolean;
+}
+
+/** Probe installed runners without blocking the server's event loop. */
+export async function discoverProvidersAsync(env: NodeJS.ProcessEnv = process.env): Promise<ProviderHealth[]> {
+  const rows = discoverProviders(env, { probeVersions: false });
+  await Promise.all(Object.values(CLI_SPECS).map(async (spec) => {
+    const row = rows.find((candidate) => candidate.id === spec.id);
+    if (!row || row.state !== "ready") return;
+    const bin = resolveBinary(spec, env);
+    if (!bin) return;
+    const version = await new Promise<string | null>((resolve) => {
+      execFile(bin, ["--version"], {
+        env: scrubEnv(env, spec.envKeys), shell: false, timeout: 3_000,
+        encoding: "utf8", maxBuffer: 64 * 1024
+      }, (error, stdout) => {
+        if (error) return resolve(null);
+        const firstLine = sanitizeOutput(String(stdout ?? ""), env).split("\n").find((line) => line.trim());
+        resolve(firstLine ? firstLine.trim().slice(0, 120) : null);
+      });
+    });
+    if (version) row.detail = row.detail.replace(/^found · /, `${version} · `);
+  }));
+  return rows;
 }
 
 /**

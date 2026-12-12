@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDefaultManifest, type ProviderHealth, type Run } from "@infinite-arms/shared";
@@ -12,6 +12,7 @@ import { createHttp } from "../../server/src/http/app.js";
 import { resolveBindPolicy } from "../../server/src/http/loopback.js";
 import { endAllRunStreams } from "../../server/src/http/runs.js";
 import { openRuntime } from "../../server/src/runtime.js";
+import { createProviders } from "../../server/src/providers/registry.js";
 import { createStore } from "../../server/src/store/db.js";
 
 const manifest = buildDefaultManifest({
@@ -75,6 +76,49 @@ afterEach(() => {
 });
 
 describe("Infinite Arms API", () => {
+  it("serves health and run events while a delayed version probe refreshes once", async () => {
+    const bin = join(configsDir, "slow-claude");
+    const started = join(configsDir, "probe-started");
+    const finished = join(configsDir, "probe-finished");
+    writeFileSync(bin, `#!/usr/bin/env node
+require("node:fs").appendFileSync(${JSON.stringify(started)}, "x");
+setTimeout(() => {
+  require("node:fs").writeFileSync(${JSON.stringify(finished)}, "finished");
+  console.log("9.9.9");
+}, 1200);
+`);
+    chmodSync(bin, 0o755);
+    const absent = join(configsDir, "absent");
+    const liveProviders = createProviders({
+      PATH: process.env.PATH ?? "", FACTORY_CLAUDE_BIN: bin,
+      FACTORY_CODEX_BIN: absent, FACTORY_TFCODE_BIN: absent,
+      FACTORY_CURSOR_BIN: absent, FACTORY_ANTIGRAVITY_BIN: absent
+    });
+    const liveClient = request(makeApp({ providers: liveProviders }));
+    const initial = await liveClient.get("/api/providers").expect(200);
+    expect(initial.body.providers.find((row: ProviderHealth) => row.id === "claude").detail).toContain("found");
+    await liveClient.get("/api/providers").expect(200);
+    for (let i = 0; i < 100 && !existsSync(started); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(existsSync(started)).toBe(true);
+    expect(readFileSync(started, "utf8")).toBe("x");
+
+    await liveClient.get("/api/health").expect(200, { ok: true, mode: "demo" });
+    const card = await liveClient.post("/api/products/work/cards").set("Idempotency-Key", "probe-run")
+      .send(createBody).expect(201);
+    await liveClient.post(`/api/cards/${card.body.card.id}/runs`).expect(201);
+    store.updateRun("run", { status: "planned" });
+    store.appendRunEvent("run", "done", { status: "planned" });
+    const events = await liveClient.get("/api/runs/run/events").expect(200);
+    expect(events.text).toContain("event: done");
+    expect(existsSync(finished)).toBe(false);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1300));
+    const refreshed = await liveClient.get("/api/providers").expect(200);
+    expect(refreshed.body.providers.find((row: ProviderHealth) => row.id === "claude").detail).toContain("9.9.9");
+    expect(readFileSync(started, "utf8")).toBe("x");
+  });
+
   it("accepts loopback Hosts and rejects a non-loopback Host or origin", async () => {
     for (const host of ["127.0.0.1:4317", "localhost", "[::1]:4317"]) {
       await client.get("/api/health").set("Host", host).expect(200, { ok: true, mode: "demo" });
