@@ -1,4 +1,4 @@
-import { canonicalVendor } from "@infinite-arms/shared";
+import { canonicalVendor, isActiveRunStatus } from "@infinite-arms/shared";
 import type {
   BoardAdapterKind,
   Card,
@@ -36,14 +36,6 @@ const COLUMN_HINTS: Record<ColumnId, string> = {
   done: "Closed"
 };
 
-const ACTIVE: ReadonlySet<RunStatus> = new Set([
-  "queued",
-  "planning",
-  "building",
-  "verifying",
-  "reviewing"
-]);
-
 export function columnLabel(id: ColumnId, clientView: boolean): string {
   return clientView ? CLIENT_COLUMNS[id] : OPERATOR_COLUMNS[id];
 }
@@ -80,11 +72,11 @@ export function phaseLabel(status: RunStatus | null | undefined): string | null 
 }
 
 export function isActiveRun(status: RunStatus | null | undefined): boolean {
-  return status != null && ACTIVE.has(status);
+  return status != null && isActiveRunStatus(status);
 }
 
 export function showFail(card: Card): boolean {
-  return card.latestVerdict === "FAIL" || card.latestRunStatus === "failed";
+  return card.latestRunStatus === "failed";
 }
 
 export function showBlocked(card: Card): boolean {

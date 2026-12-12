@@ -1,12 +1,9 @@
 import { useEffect, useState } from "react";
-import type { ProviderHealth, ProviderId, RouteConfig, RouteRole } from "@infinite-arms/shared";
+import { API_PROVIDER_IDS, CLI_PROVIDER_IDS, type ProviderHealth, type ProviderId, type RouteConfig } from "@infinite-arms/shared";
 import { errorMessage } from "./api";
-import { authModeLabel, roleLabel, sameUnderlyingVendor } from "./copy";
+import { authModeLabel, sameUnderlyingVendor } from "./copy";
 import { Banner, Dialog } from "./dialog";
-
-const LOCAL_ORDER: readonly ProviderId[] = ["claude", "codex", "tfcode", "cursor", "antigravity"];
-const API_ORDER: readonly ProviderId[] = ["anthropic", "openai", "toothfairy", "openrouter"];
-const ROLES: readonly RouteRole[] = ["planner", "builder", "reviewer"];
+import { RouteFields, normalizeRoute } from "./route-fields";
 
 export function ProvidersDrawer({
   productName,
@@ -66,52 +63,7 @@ export function ProvidersDrawer({
               Choose who plans, builds, and critiques cards for this product. Cards can still override this individually.
             </p>
             <div className="stack">
-              {ROLES.map((role) => (
-                <div className="split" key={role}>
-                  <label className="field">
-                    {roleLabel(role)}
-                    <select
-                      value={draft[role].provider}
-                      disabled={saving}
-                      onChange={(event) =>
-                        setDraft((current) =>
-                          current
-                            ? {
-                                ...current,
-                                [role]: { ...current[role], provider: event.target.value as ProviderId }
-                              }
-                            : current
-                        )
-                      }
-                    >
-                      {optionsFor(providers, draft[role].provider, role === "builder").map((provider) => (
-                        <option key={provider.id} value={provider.id}>
-                          {provider.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    Model override
-                    <input
-                      value={draft[role].model ?? ""}
-                      placeholder="Default"
-                      aria-label={`${roleLabel(role)} model override`}
-                      disabled={saving}
-                      onChange={(event) =>
-                        setDraft((current) =>
-                          current
-                            ? {
-                                ...current,
-                                [role]: { ...current[role], model: event.target.value }
-                              }
-                            : current
-                        )
-                      }
-                    />
-                  </label>
-                </div>
-              ))}
+              <RouteFields route={draft} providers={providers} disabled={saving} onChange={setDraft} />
               <label className="check">
                 <input
                   type="checkbox"
@@ -156,25 +108,6 @@ export function ProvidersDrawer({
   );
 }
 
-function optionsFor(providers: ProviderHealth[], current: ProviderId, requireWrite: boolean): ProviderHealth[] {
-  const ready = providers.filter((provider) => provider.state === "ready" && (!requireWrite || provider.supportsWrite));
-  if (ready.some((provider) => provider.id === current)) return ready;
-  const existing = providers.find((provider) => provider.id === current);
-  return existing ? [...ready, existing] : ready;
-}
-
-function normalizeRoute(route: RouteConfig): RouteConfig {
-  const clean = (model: string | null) => {
-    const trimmed = model?.trim() ?? "";
-    return trimmed.length > 0 ? trimmed : null;
-  };
-  return {
-    planner: { provider: route.planner.provider, model: clean(route.planner.model) },
-    builder: { provider: route.builder.provider, model: clean(route.builder.model) },
-    reviewer: { provider: route.reviewer.provider, model: clean(route.reviewer.model) }
-  };
-}
-
 function ProviderGroup({ title, rows, empty }: { title: string; rows: ProviderHealth[]; empty: string }) {
   return (
     <section className="group">
@@ -207,10 +140,10 @@ function groupProviders(providers: ProviderHealth[]): {
       const found = byId.get(id);
       return found ? [found] : [];
     });
-  const known = new Set<ProviderId>([...LOCAL_ORDER, ...API_ORDER, "demo"]);
+  const known = new Set<ProviderId>([...CLI_PROVIDER_IDS, ...API_PROVIDER_IDS, "demo"]);
   return {
-    local: take(LOCAL_ORDER),
-    api: take(API_ORDER),
+    local: take(CLI_PROVIDER_IDS),
+    api: take(API_PROVIDER_IDS),
     demo: byId.get("demo") ?? null,
     other: providers.filter((provider) => !known.has(provider.id))
   };

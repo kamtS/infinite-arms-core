@@ -35,11 +35,10 @@ export function IntakeDrawer({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const draftId = useRef<string | null>(null);
-  const createKey = useRef(newIdempotencyKey());
+  const [createKey] = useState(newIdempotencyKey);
 
   const fields = fieldsFor(kind);
   const canSubmit = title.trim().length > 0 && first.trim().length > 0 && !busy;
-  void clientView;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -66,7 +65,7 @@ export function IntakeDrawer({
             title: title.trim(),
             body: composeBody(kind, first, second, third)
           },
-          createKey.current
+          createKey
         );
         draftId.current = saved.id;
       }
@@ -154,7 +153,7 @@ export function IntakeDrawer({
           />
           Also open a GitHub issue
         </label>
-        {demo ? <p className="hint">Demo mode keeps this on this Mac.</p> : null}
+        {demo ? <p className="hint">Demo mode keeps this on the server.</p> : null}
         <button type="submit" className="primary" disabled={!canSubmit}>
           {busy ? "Saving…" : "Save card"}
         </button>

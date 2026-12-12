@@ -1,3 +1,4 @@
+import { factoryFetch } from "./session";
 import type {
   ApiErrorBody,
   ArtifactName,
@@ -46,7 +47,9 @@ export function errorMessage(err: unknown): string {
 }
 
 export function newIdempotencyKey(): string {
-  return crypto.randomUUID();
+  // randomUUID is unavailable on some private-network HTTP origins.
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 interface RequestOptions {
@@ -64,7 +67,7 @@ async function request(path: string, options: RequestOptions = {}): Promise<{ re
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(options.json);
   }
-  const res = await fetch(path, { method: options.method ?? "GET", headers, body });
+  const res = await factoryFetch(path, { method: options.method ?? "GET", headers, body });
   if (res.status === 204) return { res, parsed: null, text: "" };
   const text = await res.text();
   let parsed: unknown = null;
@@ -164,7 +167,7 @@ export function openEventSource(
       try {
         const headers = new Headers({ Accept: "text/event-stream" });
         if (lastId) headers.set("Last-Event-ID", lastId);
-        const res = await fetch(url, { headers, signal: ctrl.signal });
+        const res = await factoryFetch(url, { headers, signal: ctrl.signal });
         if (!res.ok || !res.body) {
           const text = await res.text().catch(() => "");
           let parsed: unknown = null;
@@ -174,20 +177,23 @@ export function openEventSource(
             parsed = text;
           }
           const err = errorFrom(res.status, parsed, text);
-          if (res.status === 400 || res.status === 403 || res.status === 404) {
+          if (stopped) return;
+          if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
             options.onError?.(err);
             return;
           }
           throw err;
         }
-        failures = 0;
         const sawDone = await readSse(res.body, ctrl.signal, (message) => {
-          if (message.id) lastId = message.id;
+          if (message.id && message.id !== lastId) {
+            lastId = message.id;
+            failures = 0;
+          }
           options.onEvent(message);
           return message.event === "done";
         });
         if (sawDone || stopped) return;
-        failures += 1;
+        throw new Error("The run stream ended before completion.");
       } catch (err) {
         if (stopped || ctrl.signal.aborted || isAbort(err)) return;
         failures += 1;
@@ -219,14 +225,18 @@ async function readSse(
     for (;;) {
       if (signal.aborted) return false;
       const { value, done } = await reader.read();
-      if (done) return false;
+      if (done || signal.aborted) return false;
       buffer += decoder.decode(value, { stream: true });
-      const chunks = buffer.split(/\n\n/);
+      const chunks = buffer.split(/\r?\n\r?\n/);
       buffer = chunks.pop() ?? "";
       for (const chunk of chunks) {
         const message = parseSseChunk(chunk);
         if (!message) continue;
-        if (onMessage(message)) return true;
+        if (onMessage(message)) {
+          await reader.cancel().catch(() => undefined);
+          return true;
+        }
+        if (signal.aborted) return false;
       }
     }
   } finally {
@@ -239,7 +249,7 @@ function parseSseChunk(raw: string): SseMessage | null {
   let event = "message";
   const data: string[] = [];
   let sawField = false;
-  for (const line of raw.split(/\n/)) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line || line.startsWith(":")) continue;
     sawField = true;
     const splitAt = line.indexOf(":");
