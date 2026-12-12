@@ -175,6 +175,7 @@ With `requirePlanApproval: true`, enable `autoPlanIntake` and start in Intake. W
 - **After a request changes**, move it to Intake so the daemon can generate a new plan.
 - **After a failed or blocked plan**, polling skips the unchanged request. Correct the underlying problem and run `npm run infinite-arms -- plan <cardId>` while the card is in Intake. The next poll posts the new pending plan. Editing the request also allows another automatic attempt.
 - **After a failed or blocked build**, review the result comment. If the plan is still current, an allowlisted user can retry with a new `/approve` comment in Ready. A previous approval cannot trigger repeated builds.
+- **If a plan lacks a Plain-English Summary**, it stays local. Generate a new Plan Card with the expected heading before approving.
 - **After a delivery error**, the daemon retries posting the plan or result on a later poll. It remembers successful moves separately so a failed result comment does not move the same card again.
 
 ## Security Checklist for External Boards

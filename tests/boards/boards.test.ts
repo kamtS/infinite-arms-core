@@ -262,6 +262,18 @@ describe("Trello board", () => {
     expect(remote.comments[2]).not.toContain(result.summary);
   });
 
+  it("keeps malformed plans local when the expected summary is missing or empty", async () => {
+    const manifest = provision(manifestFor("trello"));
+    const remote = trelloRemote();
+    const adapter = createTrelloBoardAdapter(store, { env, fetchImpl: remote.fetchImpl });
+    await adapter.syncCards(manifest);
+    const card = { ...firstCard(manifest), planRunId: "plan-1" };
+    for (const markdown of ["## Technical Plan\nDetails", "## Plain-English Summary\n\n## Technical Plan\nDetails", "Unstructured output"]) {
+      await expect(adapter.postPlanCard(manifest, card, markdown)).rejects.toThrow("Generate a fresh Plan Card.");
+    }
+    expect(remote.comments).toHaveLength(0);
+  });
+
   it("requires an allowlisted username and an exact approval command or Ready destination", async () => {
     const manifest = provision(manifestFor("trello"));
     const remote = trelloRemote();

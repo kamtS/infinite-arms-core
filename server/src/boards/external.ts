@@ -137,8 +137,19 @@ export function redactBoardOutput(value: string, env = process.env): string {
 }
 
 export function planComment(markdown: string, env: NodeJS.ProcessEnv, planRunId?: string | null): string {
-  const summary = markdown.match(/^## Plain-English Summary\s*\r?\n([\s\S]*?)(?=\r?\n(?:---|## )|(?![\s\S]))/im)?.[1];
-  const text = redactBoardOutput((summary || markdown).trim(), env);
+  // Never fall back to publishing technical sections when the planner omits
+  // the expected heading. Direct adapter callers may supply plain text.
+  const lines = markdown.split(/\r?\n/);
+  const start = lines.findIndex(line => /^##\s+Plain-English Summary\s*$/i.test(line));
+  const boundary = (line: string) => /^\s*(?:#{1,6}\s|---)/.test(line);
+  if (start === -1 && (planRunId || lines.some(boundary))) {
+    throw new Error("Plan has no Plain-English Summary. Generate a fresh Plan Card.");
+  }
+  const section = lines.slice(start + 1);
+  const end = section.findIndex(boundary);
+  const summary = section.slice(0, end === -1 ? undefined : end).join("\n").trim();
+  if (!summary) throw new Error("Plan summary is empty. Generate a fresh Plan Card.");
+  const text = redactBoardOutput(summary, env);
   const message = `${planMarker(planRunId)}\nPlan Card\n\n${text}`;
   return message.slice(0, 14_000).replace(/[\uD800-\uDBFF]$/, "");
 }
