@@ -15,6 +15,10 @@
     "web"
   ],
   "scripts": {
+    "predev": "tsc -b shared",
+    "predev:demo": "tsc -b shared",
+    "predev:headless": "tsc -b shared",
+    "preinfinite-arms": "tsc -b shared",
     "dev": "concurrently -k -n api,web -c magenta,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
     "dev:demo": "FACTORY_MODE=demo concurrently -k -n api,web -c magenta,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
     "dev:headless": "INFINITE_ARMS_UI=off npm run dev -w server",

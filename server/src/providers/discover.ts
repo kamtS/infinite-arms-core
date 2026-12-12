@@ -142,7 +142,7 @@ function probeVersion(bin: string, spec: CliProviderSpec, env: NodeJS.ProcessEnv
       maxBuffer: 64 * 1024
     });
     if (res.error || res.status !== 0) return null;
-    const firstLine = sanitizeOutput(String(res.stdout ?? "")).split("\n").find((l) => l.trim());
+    const firstLine = sanitizeOutput(String(res.stdout ?? ""), env).split("\n").find((l) => l.trim());
     return firstLine ? firstLine.trim().slice(0, 120) : null;
   } catch {
     return null;
@@ -201,7 +201,7 @@ export function discoverProviders(env: NodeJS.ProcessEnv = process.env, options:
       kind: "api",
       state: present ? "ready" : "missing",
       detail: present
-        ? `${spec.envKey} is set · planning/critique slot only (no repo edits)`
+        ? `${spec.envKey} is set · detection only (execution unavailable)`
         : `${spec.envKey} is not set.`,
       authMode: "api_key",
       supportsWrite: false,

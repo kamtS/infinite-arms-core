@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,36 @@ function run(input: Partial<Run> = {}): Run {
 }
 
 describe("SQLite store", () => {
+  it("upgrades v1 once, preserving history while retiring unbound approvals", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-migrate-"));
+    const file = join(directory, "old.sqlite");
+    try {
+      const first = createStore(file);
+      first.upsertProduct(manifest);
+      first.createCard(makeInput());
+      first.createRun(run({ status: "planned" }));
+      first.close();
+      const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+      const db = new DatabaseSync(file);
+      db.exec(`ALTER TABLE cards DROP COLUMN plan_run_id;
+        ALTER TABLE runs DROP COLUMN plan_digest;
+        UPDATE cards SET plan_approval = 'approved';
+        PRAGMA user_version = 1;`);
+      db.close();
+
+      const upgraded = createStore(file);
+      expect(upgraded.getCard("one")).toMatchObject({ title: "One", planApproval: "none", planRunId: null });
+      expect(upgraded.getRun("run-1")?.status).toBe("planned");
+      upgraded.updateCard("one", { planApproval: "pending", planRunId: "run-1" });
+      upgraded.close();
+      const reopened = createStore(file);
+      expect(reopened.getCard("one")).toMatchObject({ planApproval: "pending", planRunId: "run-1" });
+      reopened.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("persists cards, run events, sync state, and idempotency records across reopen", () => {
     const directory = mkdtempSync(join(tmpdir(), "factory-store-"));
     const file = join(directory, "nested", "store.sqlite");

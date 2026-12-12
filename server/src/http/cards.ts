@@ -1,0 +1,180 @@
+import { createHash, randomUUID } from "node:crypto";
+import { Router } from "express";
+import {
+  CARD_KINDS, COLUMN_IDS, PRIORITIES, planInputsChanged,
+  type Card, type RouteConfig, type UpdateCardRequest
+} from "@infinite-arms/shared";
+import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry } from "../contracts.js";
+import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
+import { bodyFields, invalidBody, oneOf, strings, text, validateRoute } from "./validation.js";
+
+export function cardRoutes(
+  store: FactoryStore, github: GithubGateway, orchestrator: Orchestrator, providers: ProviderRegistry
+): Router {
+  const api = Router();
+  const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
+  const card = (id: string) => store.getCard(id) ?? notFound("Card");
+  const board = (slug: string, id: string) => store.getBoard(slug, id) ?? notFound("Board");
+  const publishing = new Map<string, Promise<Card>>();
+
+  function hasPlan(current: Card): boolean {
+    if (current.planApproval === "none") return false;
+    if (orchestrator.isPlanCurrent) return orchestrator.isPlanCurrent(current);
+    const run = current.planRunId ? store.getRun(current.planRunId) : store.listRunsForCard(current.id, 1)[0];
+    return run?.cardId === current.id && run.status === "planned" && orchestrator.getRunArtifacts(run.id).plan;
+  }
+
+  function parsePatch(current: Card, body: Record<string, unknown>, route?: RouteConfig): UpdateCardRequest {
+    const patch: UpdateCardRequest = {};
+    if (body.column !== undefined) patch.column = oneOf(body.column, COLUMN_IDS, "column");
+    if (body.priority !== undefined) patch.priority = oneOf(body.priority, PRIORITIES, "priority");
+    if (body.kind !== undefined) patch.kind = oneOf(body.kind, CARD_KINDS, "kind");
+    if (body.title !== undefined) patch.title = text(body.title, "title").trim();
+    if (body.body !== undefined) patch.body = text(body.body, "description", true);
+    if (body.boardId !== undefined) patch.boardId = board(current.productSlug, text(body.boardId, "board")).id;
+    if (body.paths !== undefined) patch.paths = strings(body.paths, "paths");
+    if (body.planApproval !== undefined) {
+      // "pending" is set only by a finished plan run; clients may approve or clear.
+      patch.planApproval = oneOf(body.planApproval, ["none", "approved"] as const, "plan approval");
+    }
+    if (route) patch.route = route;
+    const routeChanged = route && JSON.stringify(route) !== JSON.stringify(current.route);
+    if (routeChanged || patch.planApproval === "approved") {
+      const active = store.getActiveRunForCard(current.id);
+      if (active) throw new FactoryHttpError(409, "run_in_progress", `Run ${active.id} is already in progress.`);
+    }
+    // The caller can name the plan they saw, but cannot write the stored binding.
+    if (body.planRunId !== undefined) {
+      if (patch.planApproval !== "approved") invalidBody("Only provide a plan run ID when approving a plan.");
+      if (text(body.planRunId, "plan run ID") !== current.planRunId) {
+        throw new FactoryHttpError(409, "plan_changed", "This plan has changed. Review the current plan before approving.");
+      }
+    }
+    if (patch.planApproval === "approved" && (planInputsChanged(current, patch) || !hasPlan(current))) {
+      throw new FactoryHttpError(409, "plan_required", "Generate a Plan Card before approving this card.");
+    }
+    return patch;
+  }
+
+  api.get("/products/:slug/cards", (req, res) => {
+    const { slug } = req.params;
+    product(slug);
+    const id = req.query.board === undefined ? undefined : text(req.query.board, "board");
+    if (id) board(slug, id);
+    res.json({ cards: store.listCards(slug, id) });
+  });
+
+  api.post("/products/:slug/cards", (req, res) => {
+    const { slug } = req.params;
+    const { manifest } = product(slug);
+    const key = req.get("Idempotency-Key");
+    if (!key?.trim() || key.length > 255) {
+      throw new FactoryHttpError(400, "idempotency_key_required", "Provide an Idempotency-Key header.");
+    }
+    const body = bodyFields(req.body, ["boardId", "kind", "priority", "title", "body", "paths"]);
+    const requestHash = createHash("sha256").update(JSON.stringify([
+      slug, Object.fromEntries(Object.entries(body).sort(([a], [b]) => a.localeCompare(b)))
+    ])).digest("hex");
+    const response = store.transaction(() => {
+      const cached = store.getIdempotency(key);
+      if (cached) {
+        if (cached.requestHash !== requestHash) {
+          throw new FactoryHttpError(409, "idempotency_conflict", "This idempotency key was already used for a different card request.");
+        }
+        return cached.responseJson;
+      }
+
+      const boardId = body.boardId === undefined ? "global" : text(body.boardId, "board");
+      board(slug, boardId);
+      const created = store.createCard({
+        id: randomUUID(), productSlug: slug, boardId, column: "intake",
+        kind: oneOf(body.kind, CARD_KINDS, "kind"),
+        priority: body.priority === undefined ? "none" : oneOf(body.priority, PRIORITIES, "priority"),
+        title: text(body.title, "title").trim(), body: text(body.body, "description"),
+        paths: body.paths === undefined ? [] : strings(body.paths, "paths"),
+        issue: null, route: manifest.route, labelSync: "not-applicable"
+      });
+      const json = JSON.stringify({ card: created });
+      store.saveIdempotency(key, requestHash, json);
+      store.recordActivity({
+        productSlug: slug, cardId: created.id, cardTitle: created.title, kind: "card_created", summary: "Created a card."
+      });
+      return json;
+    });
+    res.status(201).type("json").send(response);
+  });
+
+  api.get("/cards/:cardId", (req, res) => {
+    const current = card(req.params.cardId);
+    res.json({ card: current, runs: store.listRunsForCard(current.id, 20) });
+  });
+
+  api.patch("/cards/:cardId", asyncRoute<{ cardId: string }>(async (req, res) => {
+    const body = bodyFields(req.body, [
+      "column", "priority", "kind", "title", "body", "boardId", "paths", "route", "planApproval", "planRunId"
+    ]);
+    // Provider discovery can run CLI probes. Do that before taking the database write lock.
+    let route: RouteConfig | undefined;
+    if (body.route !== undefined) {
+      const { manifest } = product(card(req.params.cardId).productSlug);
+      route = validateRoute(manifest, body.route, github.mode === "demo", providers).route;
+    }
+    // Check and apply the exact same snapshot, even when the daemon shares our database.
+    const { current, manifest, next } = store.transaction(() => {
+      const current = card(req.params.cardId);
+      const { manifest } = product(current.productSlug);
+      const patch = parsePatch(current, body, route);
+      const next = store.updateCard(current.id, patch) ?? notFound("Card");
+      const activity = { productSlug: next.productSlug, cardId: next.id, cardTitle: next.title };
+      if (next.column !== current.column) {
+        store.recordActivity({ ...activity, kind: "column_change", summary: "Moved the card.", fromColumn: current.column, toColumn: next.column });
+      }
+      if (next.planApproval === "approved" && current.planApproval !== "approved") {
+        store.recordActivity({ ...activity, kind: "plan_approved", summary: "Approved the plan." });
+      }
+      return { current, manifest, next };
+    });
+    let updated = next;
+    if (updated.issue && (updated.column !== current.column || updated.priority !== current.priority || updated.kind !== current.kind)) {
+      let labelSync: Card["labelSync"];
+      try {
+        labelSync = await github.syncCardLabels(manifest, updated);
+      } catch (error) {
+        if (!(error instanceof FactoryHttpError && ["github_unavailable", "github_forbidden"].includes(error.code))) throw error;
+        labelSync = "not-applicable";
+      }
+      const latest = card(updated.id);
+      if (latest.column === updated.column && latest.priority === updated.priority && latest.kind === updated.kind) {
+        updated = store.updateCard(updated.id, { labelSync }) ?? latest;
+      } else {
+        updated = latest;
+      }
+    }
+    res.json({ card: updated });
+  }));
+
+  api.post("/cards/:cardId/publish", asyncRoute<{ cardId: string }>(async (req, res) => {
+    bodyFields(req.body, []);
+    const current = card(req.params.cardId);
+    const { manifest } = product(current.productSlug);
+    if (current.issue) {
+      res.json({ card: current });
+      return;
+    }
+    let pending = publishing.get(current.id);
+    if (!pending) {
+      pending = github.publishCard(manifest, current).then((result) => store.transaction(() => {
+        const updated = store.updateCard(current.id, result) ?? notFound("Card");
+        store.recordActivity({
+          productSlug: current.productSlug, cardId: current.id, cardTitle: updated.title,
+          kind: "issue_published", summary: "Published the GitHub issue."
+        });
+        return updated;
+      })).finally(() => publishing.delete(current.id));
+      publishing.set(current.id, pending);
+    }
+    res.json({ card: await pending });
+  }));
+
+  return api;
+}

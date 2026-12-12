@@ -9,14 +9,13 @@
  *   plan <cardId> [--provider <p>]           Draft a plain-English Plan Card
  *   run <cardId> [--mode plan|build|full] [--dry-run] [--publish-pr]
  *   digest <slug> [--cadence daily|weekly] [--out <file.html>]
- *   daemon [--once] [--product <slug>] [--publish-pr]
+ *   daemon [--once] [--product <slug>] [--dry-run] [--publish-pr]
  *                                            Headless board loop: sync, plan, build approved cards
  *
  * Global: --demo forces demo mode (same as FACTORY_MODE=demo).
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   COLUMN_IDS,
   PROVIDER_IDS,
@@ -28,54 +27,11 @@ import {
   type RunMode
 } from "@infinite-arms/shared";
 import { createBoardAdapter, runDaemonTick, startDaemon } from "./boards/index.js";
-import { loadProductManifests } from "./config-loader.js";
+import { deliveryOptions, parseCliArgs, UsageError, type Flags } from "./cli-options.js";
 import type { FactoryStore, RunEventRecord } from "./contracts.js";
-import { createDigest } from "./digest/render.js";
-import { createGithub } from "./github/gateway.js";
-import { ARTIFACT_FILES, createOrchestrator, OrchestratorError } from "./orchestrator/run.js";
-import { createProviders } from "./providers/registry.js";
-import { createStore } from "./store/db.js";
-
-const ROOT = fileURLToPath(new URL("../../", import.meta.url));
-
-interface Parsed {
-  command: string | undefined;
-  positionals: string[];
-  flags: Record<string, string | true>;
-}
-
-const BOOLEAN_FLAGS = new Set(["dry-run", "publish-pr", "demo", "help", "once"]);
-
-function parseArgs(argv: string[]): Parsed {
-  const positionals: string[] = [];
-  const flags: Record<string, string | true> = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
-    if (arg === "--") continue;
-    if (arg.startsWith("--")) {
-      const [key, inline] = arg.slice(2).split("=", 2) as [string, string | undefined];
-      if (inline !== undefined) {
-        flags[key] = inline;
-      } else if (BOOLEAN_FLAGS.has(key)) {
-        flags[key] = true;
-      } else {
-        const next = argv[i + 1];
-        if (next === undefined || next.startsWith("--")) {
-          throw new UsageError(`--${key} needs a value.`);
-        }
-        flags[key] = next;
-        i += 1;
-      }
-    } else if (arg === "-h") {
-      flags.help = true;
-    } else {
-      positionals.push(arg);
-    }
-  }
-  return { command: positionals.shift(), positionals, flags };
-}
-
-class UsageError extends Error {}
+import { ARTIFACT_FILES, OrchestratorError } from "./orchestrator/run.js";
+import { openRuntime } from "./runtime.js";
+import { redactTokens } from "./store/redact.js";
 
 const USAGE = `Infinite Arms CLI · Infinite arms. One sign-off.
 
@@ -85,7 +41,7 @@ const USAGE = `Infinite Arms CLI · Infinite arms. One sign-off.
   npm run infinite-arms -- plan <cardId> [--provider <id>]
   npm run infinite-arms -- run <cardId> [--mode plan|build|full] [--dry-run] [--publish-pr]
   npm run infinite-arms -- digest <slug> [--cadence daily|weekly] [--out <file.html>]
-  npm run infinite-arms -- daemon [--once] [--product <slug>] [--publish-pr]
+  npm run infinite-arms -- daemon [--once] [--product <slug>] [--dry-run] [--publish-pr]
 
   --demo   use the simulated runner and demo GitHub (or set FACTORY_MODE=demo)
 `;
@@ -99,6 +55,10 @@ const green = paint("32");
 const red = paint("31");
 const yellow = paint("33");
 const cyan = paint("36");
+
+function cardTitle(card: Card): string {
+  return redactTokens(card.title).replace(/[\u0000-\u001f\u007f]/g, " ");
+}
 
 function pad(s: string, n: number): string {
   return s.length >= n ? s.slice(0, n) : s + " ".repeat(n - s.length);
@@ -119,22 +79,7 @@ function statusColor(status: string): (s: string) => string {
   return cyan;
 }
 
-// ---------- context ----------
-function openContext(flags: Parsed["flags"]) {
-  const mode: "demo" | "live" = flags.demo === true || process.env.FACTORY_MODE === "demo" ? "demo" : "live";
-  const { manifests, source } = loadProductManifests({
-    configsDir: join(ROOT, "configs"), examplesDir: join(ROOT, "examples"), mode
-  });
-  const store = createStore(process.env.FACTORY_DB ?? join(ROOT, "data", mode === "demo" ? "factory.demo.sqlite" : "factory.sqlite"));
-  const github = createGithub(store, { mode, recordLabelCreate: store.recordLabelCreate });
-  for (const manifest of manifests) store.upsertProduct(manifest);
-  const providers = createProviders();
-  const orchestrator = createOrchestrator({ store, github, providers, mode });
-  const digest = createDigest(store);
-  return { mode, manifests, source, store, github, providers, orchestrator, digest };
-}
-
-type Ctx = ReturnType<typeof openContext>;
+type Ctx = ReturnType<typeof openRuntime>;
 
 function requireManifest(ctx: Ctx, slug: string | undefined): FactoryManifest {
   if (!slug) throw new UsageError("Missing product slug.");
@@ -192,7 +137,7 @@ function doctor(ctx: Ctx): number {
 async function sync(ctx: Ctx, slug: string | undefined): Promise<number> {
   const manifest = requireManifest(ctx, slug);
   console.log(`Syncing ${manifest.product.name} from its ${manifest.board.adapter} board…`);
-  const res = await boardAdapterFor(ctx, manifest).syncCards(manifest);
+  const res = await createBoardAdapter(manifest, ctx).syncCards(manifest);
   console.log(
     `${green("✓")} ${res.totalOpenIssues} open card(s) · ${res.imported} imported · ${res.updated} updated · source: ${res.source} · ${res.syncedAt}`
   );
@@ -225,7 +170,7 @@ function board(ctx: Ctx, slug: string | undefined, boardId: string | undefined):
       const prio = c.priority === "none" ? "    " : pad(c.priority.slice(0, 4), 4);
       const run = c.latestRunStatus ? statusColor(c.latestRunStatus)(` [${c.latestRunStatus}${c.latestVerdict ? ` ${c.latestVerdict}` : ""}]`) : "";
       const plan = c.planApproval === "pending" ? yellow(" plan?") : c.planApproval === "approved" ? green(" plan✓") : "";
-      console.log(`  ${dim(prio)} ${pad(issue, 6)} ${c.title}${run}${plan}  ${dim(c.id)}`);
+      console.log(`  ${dim(prio)} ${pad(issue, 6)} ${cardTitle(c)}${run}${plan}  ${dim(c.id)}`);
     }
     if (inCol.length > 25) console.log(dim(`  … ${inCol.length - 25} more`));
   }
@@ -294,18 +239,11 @@ async function plan(ctx: Ctx, cardId: string | undefined, provider: string | und
   if (provider !== undefined && !PROVIDER_IDS.includes(provider as ProviderId)) {
     throw new UsageError(`Unknown provider "${provider}". One of: ${PROVIDER_IDS.join(", ")}`);
   }
-  const originalRoute = card.route;
-  if (provider) {
-    ctx.store.updateCard(card.id, { route: { ...card.route, planner: { provider: provider as ProviderId, model: null } } });
-  }
-  let run: Run;
-  try {
-    run = await ctx.orchestrator.startRun(card.id, { mode: "plan" });
-    console.log(`${bold("Planning")} ${card.title} ${dim(`(${run.id})`)}`);
-    run = await streamRun(ctx, run);
-  } finally {
-    if (provider) ctx.store.updateCard(card.id, { route: originalRoute });
-  }
+  if (provider === "demo" && ctx.mode !== "demo") throw new UsageError("Use --demo for simulated plans.");
+  const planner = provider ? { provider: provider as ProviderId, model: null } : undefined;
+  const started = await ctx.orchestrator.startRun(card.id, { mode: "plan", planner });
+  console.log(`${bold("Planning")} ${cardTitle(card)} ${dim(`(${started.id})`)}`);
+  const run = await streamRun(ctx, started);
   const text = ctx.orchestrator.readArtifact(run.id, "plan");
   if (text) {
     const summary = text.match(/## Plain-English Summary[\s\S]*?(?=\n---|\n## Technical|$)/)?.[0];
@@ -315,32 +253,21 @@ async function plan(ctx: Ctx, cardId: string | undefined, provider: string | und
   return summarize(ctx, run);
 }
 
-async function runCmd(ctx: Ctx, cardId: string | undefined, flags: Parsed["flags"]): Promise<number> {
+async function runCmd(ctx: Ctx, cardId: string | undefined, flags: Flags): Promise<number> {
   const card = requireCard(ctx.store, cardId);
-  const modeFlag = flags.mode === undefined ? "full" : String(flags.mode);
+  const modeFlag = flags.mode ?? "full";
   if (!["plan", "build", "full"].includes(modeFlag)) throw new UsageError("--mode must be plan, build or full.");
-  const publishPr = flags["publish-pr"] === true;
-  // Publishing is opt-in twice: --publish-pr, and not --dry-run.
-  const dryRun = flags["dry-run"] === true || !publishPr;
+  const { dryRun, publishPr } = deliveryOptions(flags);
   let run = await ctx.orchestrator.startRun(card.id, { mode: modeFlag as RunMode, dryRun, publishPr });
-  console.log(`${bold(`${modeFlag} run`)} ${card.title} ${dim(`(${run.id}${dryRun ? " · dry run" : " · will publish a draft PR"})`)}`);
+  console.log(`${bold(`${modeFlag} run`)} ${cardTitle(card)} ${dim(`(${run.id}${dryRun ? " · dry run" : " · will publish a draft PR"})`)}`);
   run = await streamRun(ctx, run);
   return summarize(ctx, run);
 }
 
-/** Demo mode never calls Trello or Asana: external boards read the demo issue seeds instead. */
-function boardAdapterFor(ctx: Ctx, manifest: FactoryManifest) {
-  const external = manifest.board.adapter === "trello" || manifest.board.adapter === "asana";
-  const effective = ctx.mode === "demo" && external
-    ? { ...manifest, board: { ...manifest.board, adapter: "github-issues" as const } }
-    : manifest;
-  return createBoardAdapter(effective, { store: ctx.store, github: ctx.github });
-}
-
-async function daemonCmd(ctx: Ctx, flags: Parsed["flags"]): Promise<number> {
+async function daemonCmd(ctx: Ctx, flags: Flags): Promise<number> {
   let manifests = ctx.manifests.map((m) => ctx.store.getProduct(m.product.slug)?.manifest ?? m);
   if (flags.product !== undefined) {
-    manifests = [requireManifest(ctx, String(flags.product))];
+    manifests = [requireManifest(ctx, flags.product)];
   }
   if (ctx.mode === "demo") {
     // Demo mode never calls Trello or Asana.
@@ -349,11 +276,10 @@ async function daemonCmd(ctx: Ctx, flags: Parsed["flags"]): Promise<number> {
     manifests = manifests.filter((m) => !external.includes(m));
   }
   if (!manifests.length) throw new UsageError("No products to watch. Add a configs/*.factory.config.json first.");
-  const publishPr = flags["publish-pr"] === true;
-  // Publishing is opt-in: without --publish-pr every build is a dry run.
+  const { dryRun, publishPr } = deliveryOptions(flags);
   const deps = {
     manifests, store: ctx.store, github: ctx.github, orchestrator: ctx.orchestrator,
-    dryRun: !publishPr, publishPr, log: (message: string) => console.log(`${dim(new Date().toISOString())} ${message}`)
+    dryRun, publishPr, log: (message: string) => console.log(`${dim(new Date().toISOString())} ${message}`)
   };
   const names = manifests.map((m) => `${m.product.slug} (${m.board.adapter})`).join(", ");
 
@@ -383,9 +309,9 @@ async function daemonCmd(ctx: Ctx, flags: Parsed["flags"]): Promise<number> {
   return 0;
 }
 
-function digestCmd(ctx: Ctx, slug: string | undefined, flags: Parsed["flags"]): number {
+function digestCmd(ctx: Ctx, slug: string | undefined, flags: Flags): number {
   const manifest = requireManifest(ctx, slug);
-  const cadence = flags.cadence === undefined ? "daily" : String(flags.cadence);
+  const cadence = flags.cadence ?? "daily";
   if (cadence !== "daily" && cadence !== "weekly") throw new UsageError("--cadence must be daily or weekly.");
   const preview = ctx.digest.preview(manifest, cadence);
   console.log(bold(preview.subject) + dim(`  (${preview.windowLabel} · ${preview.transportNote})`));
@@ -401,12 +327,12 @@ function digestCmd(ctx: Ctx, slug: string | undefined, flags: Parsed["flags"]): 
 }
 
 async function main(argv: string[]): Promise<number> {
-  const parsed = parseArgs(argv);
+  const parsed = parseCliArgs(argv);
   if (!parsed.command || parsed.flags.help) {
     console.log(USAGE);
-    return parsed.command ? 0 : 1;
+    return parsed.flags.help ? 0 : 1;
   }
-  const ctx = openContext(parsed.flags);
+  const ctx = openRuntime({ demo: parsed.flags.demo });
   try {
     const [first] = parsed.positionals;
     switch (parsed.command) {
@@ -415,9 +341,9 @@ async function main(argv: string[]): Promise<number> {
       case "sync":
         return await sync(ctx, first);
       case "board":
-        return board(ctx, first, typeof parsed.flags.board === "string" ? parsed.flags.board : undefined);
+        return board(ctx, first, parsed.flags.board);
       case "plan":
-        return await plan(ctx, first, typeof parsed.flags.provider === "string" ? parsed.flags.provider : undefined);
+        return await plan(ctx, first, parsed.flags.provider);
       case "run":
         return await runCmd(ctx, first, parsed.flags);
       case "digest":
@@ -445,7 +371,7 @@ main(process.argv.slice(2)).then(
       console.error(red(`${err.message} (${err.code})`));
       process.exitCode = err.status === 409 ? 75 : 1;
     } else {
-      console.error(red(err instanceof Error ? err.message : String(err)));
+      console.error(red(redactTokens(err instanceof Error ? err.message : String(err))));
       process.exitCode = 1;
     }
   }

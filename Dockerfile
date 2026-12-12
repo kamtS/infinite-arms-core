@@ -31,6 +31,7 @@ COPY web/package.json ./web/
 RUN npm ci --omit=dev --workspace=shared --workspace=server \
   && npm cache clean --force
 
+COPY examples ./examples
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/web/dist ./web/dist

@@ -2,7 +2,9 @@
 
 Infinite Arms Core separates **where your team manages work** from **how plans, isolated worktree builds, cross-vendor critiques, and Draft PRs execute**.
 
-You can use the built-in editorial Kanban UI, or run Infinite Arms Core headless (`INFINITE_ARMS_UI=off` or `npm run infinite-arms -- daemon --once`) against **Trello**, **Asana**, or **GitHub Issues**.
+Run `npm run infinite-arms -- daemon` to poll **Trello**, **Asana**, or **GitHub Issues** continuously. Add `--once` for a single poll. The separate `npm run dev:headless` command serves the HTTP API without the Kanban UI.
+
+The daemon runs verification and review locally by default. Add `--publish-pr` to let a passing build push its branch and open a Draft PR. Either mode can post comments and move cards on the configured board.
 
 ## Manifest Configuration (`board`)
 
@@ -30,9 +32,9 @@ Every `factory.config.json` supports a `board` block:
 | `adapter` | Yes (default `github-issues`) | One of `"builtin"`, `"github-issues"`, `"trello"`, `"asana"`. |
 | `externalId` | Required for `trello` and `asana` | Trello board ID or Asana project GID. Must be `null` or omitted for `builtin` / `github-issues`. |
 | `columnMap` | Optional | Maps the 5 canonical columns (`intake`, `ready`, `building`, `in_review`, `done`) to list/section/column names on your external board. |
-| `approvers` | Recommended for external boards | Allowlist of handles, usernames, emails, or user GIDs permitted to approve cards for builds. |
+| `approvers` | Required for unattended Trello and Asana builds | Trello usernames or Asana email addresses and user GIDs permitted to approve builds. |
 | `pollIntervalSeconds` | Optional (`10`–`86400`, default `60`) | Polling interval for headless sync loops. |
-| `autoPlanIntake` | Optional (default `false`) | When `true`, new cards in `intake` automatically generate a read-only plain-English Plan Card for human sign-off. |
+| `autoPlanIntake` | Optional (default `false`) | Generates read-only plans for Intake cards. On Trello and Asana this also posts pending Intake plan summaries, including plans generated manually. |
 
 ---
 
@@ -50,9 +52,10 @@ Best for solo builders or teams that want a local-first editorial Kanban board w
 
 Default adapter when `board` is omitted. See [`examples/nextjs-app.factory.config.json`](../examples/nextjs-app.factory.config.json).
 
-- **Credentials:** `GITHUB_TOKEN` (fine-grained token scoped to issues + pull requests on the target repo).
-- **Label safety:** `github.labelPolicy` defaults to `"read-only"`, so Infinite Arms Core reads issues without creating or mutating repository labels. Opt into `"sync-existing"` or `"manage"` only if you want bidirectional label updates.
-- **Sync:** `npm run infinite-arms -- sync <slug>` or trigger sync from the UI/daemon.
+- **Authenticate** with a `GITHUB_TOKEN` scoped to issues and pull requests on the target repo, or use your local `gh` session.
+- **Label writes** are disabled by default. Set `github.labelPolicy` to `"sync-existing"` to add existing labels, or `"manage"` to also create missing labels under the configured prefix.
+- **Sync** issues with `npm run infinite-arms -- sync <slug>` or trigger sync from the UI or daemon. The initial import uses configured label mappings, then common scoped labels. Later syncs preserve local columns. Closing an issue clears its local plan approval and removes it from daemon processing.
+- **Approve** GitHub issue plans in the local UI. Moving a GitHub label alone cannot authorize a build.
 
 ---
 
@@ -104,14 +107,14 @@ Match `board.columnMap` to the exact list names on your Trello board and list ev
 # Single poll pass
 npm run infinite-arms -- daemon --once
 
-# Or continuous headless server
-npm run dev:headless
+# Or poll continuously
+npm run infinite-arms -- daemon
 ```
 
 **Workflow in Trello:**
 1. Drop a request into **Requests** (`intake`). If `autoPlanIntake` is `true`, Infinite Arms Core drafts a plain-English Plan Card and posts it as a comment on the card.
 2. An allowlisted user in `board.approvers` reviews the Plan Card and moves the card to **Approved** (`ready`).
-3. Infinite Arms Core builds in a fresh git worktree, runs your `verify` commands, runs an independent cross-vendor critique, opens a **Draft PR**, comments the link on Trello, and moves the card to **Ready for Review** (`in_review`).
+3. Infinite Arms Core builds in a fresh git worktree, runs your `verify` commands and requests an independent cross-vendor critique. A passing build moves to **Ready for Review** (`in_review`). The result comment includes a Draft PR link when publishing succeeds.
 
 ---
 
@@ -160,10 +163,20 @@ Match `board.columnMap` to the exact section names in your Asana project and pop
 ```bash
 npm run infinite-arms -- daemon --once
 # or
-npm run dev:headless
+npm run infinite-arms -- daemon
 ```
 
 ---
+
+## Approvals and retries on Trello and Asana
+
+With `requirePlanApproval: true`, enable `autoPlanIntake` and start in Intake. Wait for the daemon to post the Plan Card. An allowlisted user can move the card to Ready or enter `/approve` in a comment while the card is in Ready. Each new move supersedes earlier approval actions. The daemon checks the plan identifier in the board history against its local record. If the marker is missing, including when it falls outside Trello's 25 most recent relevant actions, generate a fresh plan.
+
+- **After a request changes**, move it to Intake so the daemon can generate a new plan.
+- **After a failed or blocked plan**, polling skips the unchanged request. Correct the underlying problem and run `npm run infinite-arms -- plan <cardId>` while the card is in Intake. The next poll posts the new pending plan. Editing the request also allows another automatic attempt.
+- **After a failed or blocked build**, review the result comment. If the plan is still current, an allowlisted user can retry with a new `/approve` comment in Ready. A previous approval cannot trigger repeated builds.
+- **If a plan lacks a Plain-English Summary**, it stays local. Generate a new Plan Card with the expected heading before approving.
+- **After a delivery error**, the daemon retries posting the plan or result on a later poll. It remembers successful moves separately so a failed result comment does not move the same card again.
 
 ## Security Checklist for External Boards
 

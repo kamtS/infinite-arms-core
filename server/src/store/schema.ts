@@ -1,3 +1,8 @@
+import { ACTIVE_RUN_STATUSES } from "@infinite-arms/shared";
+
+// Only constant, application-defined status values are interpolated here.
+export const activeStatusesSql = ACTIVE_RUN_STATUSES.map(status => `'${status}'`).join(", ");
+
 export const schema = `
 CREATE TABLE IF NOT EXISTS products (
   slug TEXT PRIMARY KEY,
@@ -61,7 +66,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active ON runs (card_id)
-  WHERE status IN ('queued', 'planning', 'building', 'verifying', 'reviewing');
+  WHERE status IN (${activeStatusesSql});
 CREATE TABLE IF NOT EXISTS run_events (
   run_id TEXT NOT NULL REFERENCES runs(id),
   seq INTEGER NOT NULL,
@@ -104,5 +109,13 @@ CREATE TABLE IF NOT EXISTS label_creates (
   created_at TEXT NOT NULL,
   PRIMARY KEY (product_slug, label)
 );
-PRAGMA user_version = 1;
+`;
+
+// Version 1 stored an approval flag without the identity of the approved
+// document. Preserve all cards, runs and artifacts, but require fresh sign-off.
+export const bindPlanMigration = `
+ALTER TABLE cards ADD COLUMN plan_run_id TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN plan_digest TEXT;
+UPDATE cards SET plan_approval = 'none' WHERE plan_approval <> 'none';
+PRAGMA user_version = 2;
 `;

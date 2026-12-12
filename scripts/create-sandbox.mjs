@@ -314,6 +314,9 @@ function main() {
   }
 
   if (existsSync(SANDBOX_DIR)) {
+    if (!reset) {
+      throw new Error(`Existing directory at ${SANDBOX_DIR}. Inspect it before using --reset to replace it.`);
+    }
     rmSync(SANDBOX_DIR, { recursive: true, force: true });
   }
 

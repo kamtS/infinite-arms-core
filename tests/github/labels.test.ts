@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { buildDefaultManifest, parseManifest, type FactoryManifest } from "@infinite-arms/shared";
@@ -24,7 +24,7 @@ function setup(manifest = initial) {
   return { store, card };
 }
 
-vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
+vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 
 afterEach(() => {
   vi.resetAllMocks();
@@ -133,6 +133,61 @@ describe("GitHub gateway label policy", () => {
     }
   });
 
+  it("honours custom kind and priority mappings and ignores unknown status keys", async () => {
+    const manifest = structuredClone(initial);
+    manifest.github.labelMap.kind.feature = "New capability";
+    manifest.github.labelMap.priority.medium = "P2";
+    const { store } = setup(manifest);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response([{
+      number: 10, title: "New issue", body: "", html_url: "https://github.com/test/sample/issues/10",
+      state: "open", updated_at: "2026-12-09T00:00:00.000Z",
+      labels: ["NEW CAPABILITY", "p2", "team:status:constructor", "bug", "team:priority:low"]
+    }])));
+    try {
+      const gateway = createGithub(store, { mode: "live", env: { GH_TOKEN: "test-token" } });
+      await gateway.syncProduct(manifest);
+      expect(store.findCardByIssueNumber("sample", 10)).toMatchObject({
+        kind: "feature", priority: "medium", column: "intake"
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("retires a closed issue and refuses to relink its copied marker to a different issue", async () => {
+    const { store, card } = setup();
+    const issue = {
+      number: 10, title: "New issue", body: `<!-- factory:card=${card.id} -->`,
+      html_url: "https://github.com/test/sample/issues/10", state: "open",
+      labels: [], updated_at: "2026-12-09T00:00:00.000Z"
+    };
+    const fetchSpy = vi.fn().mockResolvedValueOnce(response([issue])).mockResolvedValueOnce(response([issue]));
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      store.updateCard(card.id, { planApproval: "approved" });
+      const gateway = createGithub(store, { mode: "live", env: { GH_TOKEN: "test-token" } });
+      expect(await gateway.syncProduct(initial)).toMatchObject({ imported: 1, updated: 1 });
+      expect(store.getCard(card.id)).toMatchObject({
+        title: card.title, planApproval: "none", issue: { number: 9, state: "closed" }
+      });
+      expect(store.findCardByIssueNumber("sample", 10)?.id).not.toBe(card.id);
+      expect(await gateway.syncProduct(initial)).toMatchObject({ imported: 0, updated: 0 });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("distinguishes a failed PR count from an empty review queue", async () => {
+    const { store } = setup();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({}, 403)));
+    try {
+      const gateway = createGithub(store, { mode: "live", env: { GH_TOKEN: "test-token" } });
+      await expect(gateway.countOpenFactoryPrs(initial)).rejects.toMatchObject({ code: "github_forbidden" });
+    } finally {
+      store.close();
+    }
+  });
+
   it("maps any scoped status, kind and priority labels from the demo seeds", async () => {
     const manifest = parseManifest(JSON.parse(readFileSync("examples/trello-headless.factory.config.json", "utf8")));
     const store = createStore(":memory:");
@@ -154,13 +209,38 @@ describe("GitHub gateway label policy", () => {
     const { store } = setup();
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
-    vi.mocked(execFileSync).mockReturnValue("[]");
+    vi.mocked(execFile).mockImplementation((_file, _args, _options, callback) => {
+      callback(null, "[]", "");
+      return {} as ReturnType<typeof execFile>;
+    });
     try {
       const gateway = createGithub(store, { mode: "live", env: {} });
       await expect(gateway.listIssues(initial)).resolves.toEqual({ issues: [], source: "gh_cli" });
-      expect(execFileSync).toHaveBeenCalledWith("gh", ["api", "repos/test/sample/issues?state=open&per_page=100"],
-        expect.objectContaining({ shell: false, timeout: 10_000 }));
+      expect(execFile).toHaveBeenCalledWith("gh", ["api", "repos/test/sample/issues?state=open&per_page=100"],
+        expect.objectContaining({ shell: false, timeout: 10_000 }), expect.any(Function));
       expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("passes CLI writes over stdin, scrubs unrelated secrets and normalises gh HTTP errors", async () => {
+    const { store, card } = setup();
+    const end = vi.fn();
+    const stdin = { on: vi.fn(), end };
+    vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+      expect(options.env).not.toHaveProperty("ASANA_ACCESS_TOKEN");
+      if (args.includes("--input")) callback(new Error("private detail"), "", "gh: denied (HTTP 403)");
+      else callback(null, "[]", "");
+      return { stdin } as unknown as ReturnType<typeof execFile>;
+    });
+    try {
+      const gateway = createGithub(store, { mode: "live", env: { ASANA_ACCESS_TOKEN: "example-secret" } });
+      await expect(gateway.publishCard(initial, { ...card, issue: null })).rejects.toMatchObject({
+        code: "github_forbidden"
+      });
+      expect(JSON.parse(end.mock.calls[1]![0])).toMatchObject({ title: card.title, body: expect.stringContaining(card.body) });
+      expect(vi.mocked(execFile).mock.calls[1]![1]).toEqual(["api", "repos/test/sample/issues", "--method", "POST", "--input", "-"]);
     } finally {
       store.close();
     }

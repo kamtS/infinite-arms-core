@@ -1,0 +1,78 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { ArtifactName, Card, FactoryManifest, RunArtifacts } from "@infinite-arms/shared";
+import type { FactoryStore, RunEventRecord } from "../contracts.js";
+import { sanitizeOutput, truncateOutput } from "../providers/cli.js";
+import { OrchestratorError, type RunState } from "./state.js";
+
+export const ARTIFACT_FILES: Record<ArtifactName, string> = {
+  plan: "plan.md",
+  diff: "diff-summary.md",
+  verification: "verification.txt",
+  verdict: "verdict.md",
+  pr_preview: "pr-preview.md"
+};
+
+export function planDigest(card: Card, manifest: FactoryManifest, text: string): string {
+  const { repo, checkout, defaultBranch } = manifest.product;
+  const scope = [repo, checkout, defaultBranch, card.id, card.boardId, card.title, card.body, card.kind, card.paths];
+  return createHash("sha256").update(JSON.stringify(scope)).update(text).digest("hex");
+}
+
+export function planScopeDigest(card: Card, manifest: FactoryManifest): string {
+  return planDigest(card, manifest, "");
+}
+
+export function createArtifacts(
+  runsDir: string,
+  store: FactoryStore,
+  demo: boolean,
+  emit: (id: string, event: RunEventRecord["event"], data: Record<string, unknown>) => void
+) {
+  function runDirFor(runId: string): string {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(runId)) throw new OrchestratorError("Invalid run id", "invalid_run_id", 400);
+    return path.join(runsDir, runId);
+  }
+
+  function writeArtifact(state: RunState, name: ArtifactName, content: string): string {
+    const file = ARTIFACT_FILES[name];
+    const saved = truncateOutput(sanitizeOutput(content));
+    writeFileSync(path.join(state.runDir, file), saved, "utf8");
+    emit(state.run.id, "artifact", { name, file });
+    return saved;
+  }
+
+  function getRunArtifacts(runId: string): RunArtifacts {
+    const dir = runDirFor(runId);
+    const has = (n: ArtifactName) => existsSync(path.join(dir, ARTIFACT_FILES[n]));
+    return { plan: has("plan"), diff: has("diff"), verification: has("verification"), verdict: has("verdict"), pr_preview: has("pr_preview") };
+  }
+
+  function readArtifact(runId: string, name: ArtifactName): string | null {
+    if (!Object.hasOwn(ARTIFACT_FILES, name)) return null;
+    const file = path.join(runDirFor(runId), ARTIFACT_FILES[name]);
+    try {
+      return readFileSync(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  // Always load the precise document offered for approval. A newer failed
+  // attempt, older plan, or copied build artifact cannot stand in for it.
+  function currentPlan(card: Card): string | null {
+    if (!card.planRunId || card.planApproval === "none") return null;
+    const run = store.getRun(card.planRunId);
+    if (!run || run.cardId !== card.id || run.status !== "planned" || !run.planDigest) return null;
+    if ((run.route.planner.provider === "demo") !== demo) return null;
+    const manifest = store.getProduct(card.productSlug)?.manifest;
+    const text = readArtifact(run.id, "plan");
+    return manifest && text && run.planDigest === planDigest(card, manifest, text) ? text : null;
+  }
+
+  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan };
+}
+
+export type WriteArtifact = ReturnType<typeof createArtifacts>["writeArtifact"];

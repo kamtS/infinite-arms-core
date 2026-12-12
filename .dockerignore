@@ -1,0 +1,13 @@
+# Only the workspace packages and public examples belong in the build context.
+*
+!package.json
+!package-lock.json
+!tsconfig.base.json
+!shared/
+!server/
+!web/
+!examples/
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/.env*

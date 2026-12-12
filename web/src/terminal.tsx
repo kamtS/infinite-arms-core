@@ -3,7 +3,7 @@ import { openEventSource } from "./api";
 import type { SseMessage } from "./api";
 
 export function Terminal({ runId, onDone }: { runId: string; onDone?: () => void }) {
-  const [lines, setLines] = useState<string[]>([]);
+  const [output, setOutput] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
   const stickRef = useRef(true);
   const onDoneRef = useRef(onDone);
@@ -11,18 +11,21 @@ export function Terminal({ runId, onDone }: { runId: string; onDone?: () => void
 
   useEffect(() => {
     stickRef.current = true;
-    setLines([]);
+    setOutput("");
+    // Keep the browser's replay buffer bounded even on verbose builds.
+    const append = (line: string) => setOutput((previous) => {
+      const next = previous ? `${previous}\n${line}` : line;
+      return next.length > 256_000 ? `[Earlier output omitted]\n${next.slice(-255_950)}` : next;
+    });
     const handle = openEventSource(`/api/runs/${encodeURIComponent(runId)}/events`, {
       onEvent: (message) => {
         const line = formatStreamLine(message);
-        if (line) {
-          setLines((current) => [...current, line]);
-        }
+        if (line) append(line);
         if (message.event === "done") onDoneRef.current?.();
       },
       onError: (error) => {
         const sentence = error instanceof Error ? error.message : "The live stream dropped.";
-        setLines((current) => [...current, sentence]);
+        append(sentence);
       }
     });
     return () => handle.close();
@@ -32,7 +35,7 @@ export function Terminal({ runId, onDone }: { runId: string; onDone?: () => void
     const el = preRef.current;
     if (!el || !stickRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [lines]);
+  }, [output]);
 
   return (
     <pre
@@ -45,7 +48,7 @@ export function Terminal({ runId, onDone }: { runId: string; onDone?: () => void
         stickRef.current = distance < 28;
       }}
     >
-      {lines.length === 0 ? "Waiting for output…" : lines.join("\n")}
+      {output || "Waiting for output…"}
     </pre>
   );
 }

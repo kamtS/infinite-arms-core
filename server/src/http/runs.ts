@@ -1,8 +1,8 @@
 import { Router, type Response } from "express";
-import type { ArtifactName, Run } from "@infinite-arms/shared";
+import { isActiveRunStatus, type ArtifactName, type Run } from "@infinite-arms/shared";
 import type { FactoryStore, Orchestrator, RunEventRecord, StartRunOptions } from "../contracts.js";
-import { cleanEventData } from "../store/redact.js";
-import { FactoryHttpError } from "./errors.js";
+import { cleanEventData, redactTokens } from "../store/redact.js";
+import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
 import { bodyFields, invalidBody, oneOf } from "./validation.js";
 
 const artifacts: ArtifactName[] = ["plan", "diff", "verification", "verdict", "pr_preview"];
@@ -19,15 +19,11 @@ export function endAllRunStreams(): number {
 
 export function runRoutes(store: FactoryStore, orchestrator: Orchestrator): Router {
   const router = Router();
-  const needRun = (id: string): Run => {
-    const run = store.getRun(id);
-    if (!run) throw new FactoryHttpError(404, "not_found", "Run not found.");
-    return run;
-  };
+  const needRun = (id: string): Run => store.getRun(id) ?? notFound("Run");
 
-  router.post("/cards/:cardId/runs", (req, res, next) => {
+  router.post("/cards/:cardId/runs", asyncRoute<{ cardId: string }>(async (req, res) => {
     const cardId = req.params.cardId;
-    if (!store.getCard(cardId)) throw new FactoryHttpError(404, "not_found", "Card not found.");
+    if (!store.getCard(cardId)) notFound("Card");
     const body = bodyFields(req.body, ["mode", "dryRun", "publishPr"]);
     const options: StartRunOptions = {};
     if (body.mode !== undefined) options.mode = oneOf(body.mode, ["plan", "build", "full"] as const, "run mode");
@@ -37,19 +33,9 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator): Rout
       if (typeof value !== "boolean") invalidBody(`${field} must be a boolean.`);
       options[field] = value;
     }
-    void orchestrator.startRun(cardId, options).then((run) => {
-      res.status(run.status === "queued" ? 202 : 201).json({ run });
-    }).catch((error: unknown) => {
-      // The orchestrator owns stale-run recovery and reports public domain errors.
-      if (error instanceof Error && error.name === "OrchestratorError" && "status" in error &&
-        "code" in error && typeof error.status === "number" && typeof error.code === "string" &&
-        error.status >= 400 && error.status < 500) {
-        next(new FactoryHttpError(error.status, error.code, error.message));
-      } else {
-        next(error);
-      }
-    });
-  });
+    const run = await orchestrator.startRun(cardId, options);
+    res.status(run.status === "queued" ? 202 : 201).json({ run });
+  }));
 
   router.get("/runs/:runId", (req, res) => {
     const run = needRun(req.params.runId);
@@ -60,15 +46,18 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator): Rout
     const run = needRun(req.params.runId);
     const name = artifacts.find((artifact) => artifact === req.params.name);
     const artifact = name ? orchestrator.readArtifact(run.id, name) : null;
-    if (artifact === null) throw new FactoryHttpError(404, "not_found", "Artifact not found.");
+    if (artifact === null) notFound("Artifact");
     res.type(name === "verification" ? "text/plain" : "text/markdown").send(artifact);
   });
 
   router.post("/runs/:runId/cancel", (req, res) => {
     bodyFields(req.body, []);
     const run = needRun(req.params.runId);
-    if (!orchestrator.cancelRun(run.id)) {
+    if (!isActiveRunStatus(run.status)) {
       throw new FactoryHttpError(409, "run_not_active", "This run has already finished.");
+    }
+    if (!orchestrator.cancelRun(run.id)) {
+      throw new FactoryHttpError(409, "run_not_local", "Cancel this run from the process that started it.");
     }
     res.json({ run: needRun(run.id) });
   });
@@ -95,7 +84,7 @@ function streamRun(store: FactoryStore, orchestrator: Orchestrator, runId: strin
   let replaying = true;
   let closed = false;
   let unsubscribe: (() => void) | undefined;
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
   const buffered: RunEventRecord[] = [];
 
   const cleanUp = () => {
@@ -103,7 +92,7 @@ function streamRun(store: FactoryStore, orchestrator: Orchestrator, runId: strin
     openStreams.delete(finish);
     unsubscribe?.();
     unsubscribe = undefined;
-    clearInterval(heartbeat);
+    clearInterval(poll);
   };
   function finish() {
     cleanUp();
@@ -125,11 +114,37 @@ function streamRun(store: FactoryStore, orchestrator: Orchestrator, runId: strin
     else send(entry);
   });
 
-  for (const entry of store.listRunEvents(runId)) send(entry);
+  // CLI and daemon events are written to SQLite by another process, outside
+  // this orchestrator's subscription. Read status first so completion cannot
+  // race ahead of the last persisted events.
+  function catchUp(afterSeq: number) {
+    const run = store.getRun(runId);
+    if (!run) return finish();
+    for (const entry of store.listRunEvents(runId, afterSeq)) send(entry);
+    if (!closed && !isActiveRunStatus(run.status)) {
+      // A shutdown may have persisted terminal status just before writing the final event.
+      const { status, verdict, prUrl } = run;
+      const error = run.error ? redactTokens(run.error) : null;
+      res.write(`event: done\ndata: ${JSON.stringify({ status, verdict, error, prUrl })}\n\n`);
+      finish();
+    }
+  }
+
+  // Include the cursor entry in case it was the terminal event. send() deduplicates.
+  catchUp(Math.max(0, cursor - 1));
   replaying = false;
   for (const entry of buffered.sort((a, b) => a.seq - b.seq)) send(entry);
   if (!closed) {
-    heartbeat = setInterval(() => res.write(": ping\n\n"), 15_000);
-    heartbeat.unref();
+    let ticks = 0;
+    poll = setInterval(() => {
+      try {
+        catchUp(lastSeq);
+        if (!closed && ++ticks % 15 === 0) res.write(": ping\n\n");
+      } catch {
+        // Let the client reconnect with Last-Event-ID after a transient read error.
+        finish();
+      }
+    }, 1_000);
+    poll.unref();
   }
 }

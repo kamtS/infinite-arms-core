@@ -1,22 +1,22 @@
-import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import express, { type Request, type RequestHandler, type Response } from "express";
+import express from "express";
 import helmet from "helmet";
 import {
-  buildDefaultManifest, CARD_KINDS, COLUMN_IDS, FactoryConfigError, PRIORITIES, slugify,
-  type BoardDef, type Card, type FactoryManifest, type UpdateCardRequest, type WrapProductRequest
+  buildDefaultManifest, FactoryConfigError, slugify,
+  type BoardDef, type FactoryManifest, type WrapProductRequest
 } from "@infinite-arms/shared";
 import { createBoardAdapter } from "../boards/index.js";
-import { saveManifest } from "../config-loader.js";
+import { ManifestConflictError, saveManifest } from "../config-loader.js";
 import type { BoardAdapter, DigestService, FactoryStore, GithubGateway, Orchestrator, ProviderRegistry } from "../contracts.js";
 import { redactTokens } from "../store/redact.js";
-import { FactoryHttpError, jsonErrors } from "./errors.js";
+import { cardRoutes } from "./cards.js";
+import { asyncRoute, FactoryHttpError, jsonErrors, notFound } from "./errors.js";
 import { isLoopbackHostHeader, requireBearer, type RemoteAccess } from "./loopback.js";
 import { runRoutes } from "./runs.js";
-import { bodyFields, invalidBody, oneOf, strings, text, validateManifest } from "./validation.js";
+import { bodyFields, invalidBody, oneOf, text, validateManifest, validateRoute } from "./validation.js";
 
 interface HttpDependencies {
-  store: FactoryStore & { transaction?<T>(write: () => T): T };
+  store: FactoryStore;
   github: GithubGateway;
   orchestrator: Orchestrator;
   digest: DigestService;
@@ -35,14 +35,6 @@ interface HttpDependencies {
   boardAdapterFor?: (manifest: FactoryManifest) => BoardAdapter;
 }
 
-function asyncRoute<Params>(handler: (req: Request<Params>, res: Response) => Promise<void>): RequestHandler<Params> {
-  return (req, res, next) => { void handler(req, res).catch(next); };
-}
-
-function notFound(entity: string): never {
-  throw new FactoryHttpError(404, "not_found", `${entity} not found.`);
-}
-
 function boardIdFor(name: string, manifest: FactoryManifest): string {
   const base = slugify(name).replace(/-$/, "");
   if (!base) invalidBody("Enter a board name with a letter or number.");
@@ -59,9 +51,6 @@ function checkoutExists(checkout: string): boolean {
 function protectBuiltin(): never {
   throw new FactoryHttpError(409, "builtin_board", "The built-in board cannot be removed or have its filter changed.");
 }
-
-/** Card text changes invalidate any Plan Card approval. */
-const PLAN_REQUIRED_MESSAGE = "Generate a Plan Card before approving this card.";
 
 function sameOrigin(origin: string, host: string | undefined): boolean {
   try {
@@ -103,32 +92,24 @@ export function createHttp({
     next();
   });
   if (remote) api.use(requireBearer(remote));
-  app.use(express.json({ limit: "256kb" }));
+  api.use(express.json({ limit: "256kb" }));
 
   const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
-  const card = (id: string) => store.getCard(id) ?? notFound("Card");
   const board = (slug: string, id: string) => store.getBoard(slug, id) ?? notFound("Board");
   const allowDemoRoute = github.mode === "demo";
-  const publishing = new Map<string, Promise<Card>>();
-  const write = <T>(operation: () => T): T => store.transaction ? store.transaction(operation) : operation();
-  const adapterFor = boardAdapterFor ?? ((manifest: FactoryManifest): BoardAdapter => {
-    // Demo mode never calls Trello or Asana: external boards read the demo issue seeds instead.
-    const external = manifest.board.adapter === "trello" || manifest.board.adapter === "asana";
-    const effective = github.mode === "demo" && external
-      ? { ...manifest, board: { ...manifest.board, adapter: "github-issues" as const } }
-      : manifest;
-    return createBoardAdapter(effective, { store, github });
-  });
+  const adapterFor = boardAdapterFor ?? ((manifest: FactoryManifest) => createBoardAdapter(manifest, { store, github }));
 
-  /** A card counts as planned only if it is currently awaiting approval and has a Plan Card artifact. */
-  const hasPlanCard = (cardId: string): boolean => {
-    const current = store.getCard(cardId);
-    if (!current || current.planApproval !== "pending") return false;
-    return store.listRunsForCard(cardId, 20).some((run) =>
-      orchestrator.getRunArtifacts(run.id).plan ||
-      (github.mode === "demo" && run.mode !== "build" && run.status === "planned")
-    );
-  };
+  function persist(manifest: FactoryManifest, expected: FactoryManifest | null) {
+    store.transaction(() => {
+      store.upsertProduct(manifest);
+      try {
+        saveManifest(configsDir, manifest, { allowDemoRoute, expected });
+      } catch (error) {
+        if (error instanceof ManifestConflictError) throw new FactoryHttpError(409, "config_conflict", error.message);
+        throw error;
+      }
+    });
+  }
 
   api.get("/health", (_req, res) => res.json({ ok: true, mode: github.mode }));
 
@@ -154,8 +135,7 @@ export function createHttp({
     if (store.getProduct(manifest.product.slug)) {
       throw new FactoryHttpError(409, "product_exists", "A product already uses this slug.");
     }
-    saveManifest(configsDir, manifest);
-    store.upsertProduct(manifest);
+    persist(manifest, null);
     res.status(201).json({ manifest, checkoutExists: checkoutExists(manifest.product.checkout), lastSyncedAt: null });
   });
 
@@ -172,23 +152,11 @@ export function createHttp({
     if (body.applyToIdleCards !== undefined && typeof body.applyToIdleCards !== "boolean") {
       invalidBody("applyToIdleCards must be a boolean.");
     }
-    const updated = validateManifest({ ...manifest, route: body.route }, allowDemoRoute);
-    if (!allowDemoRoute && updated.route.builder.provider !== "demo") {
-      const builderHealth = providers.getHealth(updated.route.builder.provider);
-      if (!builderHealth.supportsWrite) {
-        throw new FactoryHttpError(
-          400,
-          "invalid_route",
-          `${builderHealth.label} cannot edit code, so it cannot be the builder.`
-        );
-      }
-    }
-    saveManifest(configsDir, updated);
-    store.upsertProduct(updated);
+    const updated = validateRoute(manifest, body.route, allowDemoRoute, providers);
     let updatedCards = 0;
     let skippedActiveCards = 0;
-    if (body.applyToIdleCards) {
-      write(() => {
+    store.transaction(() => {
+      if (body.applyToIdleCards) {
         for (const existing of store.listCards(slug)) {
           if (existing.column === "done") continue;
           if (store.getActiveRunForCard(existing.id)) {
@@ -200,8 +168,9 @@ export function createHttp({
             updatedCards += 1;
           }
         }
-      });
-    }
+      }
+      persist(updated, manifest);
+    });
     res.json({ manifest: updated, updatedCards, skippedActiveCards });
   });
 
@@ -226,8 +195,7 @@ export function createHttp({
 
   function persistBoards(manifest: FactoryManifest, boards: BoardDef[]): FactoryManifest {
     const updated = validateManifest({ ...manifest, boards }, allowDemoRoute);
-    saveManifest(configsDir, updated);
-    store.upsertProduct(updated);
+    persist(updated, manifest);
     return updated;
   }
 
@@ -263,145 +231,6 @@ export function createHttp({
     res.status(204).end();
   });
 
-  api.get("/products/:slug/cards", (req, res) => {
-    const { slug } = req.params;
-    product(slug);
-    const id = req.query.board === undefined ? undefined : text(req.query.board, "board");
-    if (id) board(slug, id);
-    res.json({ cards: store.listCards(slug, id) });
-  });
-
-  api.post("/products/:slug/cards", (req, res) => {
-    const { slug } = req.params;
-    const { manifest } = product(slug);
-    const key = req.get("Idempotency-Key");
-    if (!key?.trim() || key.length > 255) {
-      throw new FactoryHttpError(400, "idempotency_key_required", "Provide an Idempotency-Key header.");
-    }
-    const body = bodyFields(req.body, ["boardId", "kind", "priority", "title", "body", "paths"]);
-    const requestHash = createHash("sha256").update(JSON.stringify([
-      slug, Object.fromEntries(Object.entries(body).sort(([a], [b]) => a.localeCompare(b)))
-    ])).digest("hex");
-    const response = write(() => {
-      const cached = store.getIdempotency(key);
-      if (cached) {
-        if (cached.requestHash !== requestHash) {
-          throw new FactoryHttpError(409, "idempotency_conflict", "This idempotency key was already used for a different card request.");
-        }
-        return cached.responseJson;
-      }
-
-      const boardId = body.boardId === undefined ? "global" : text(body.boardId, "board");
-      board(slug, boardId);
-      const created = store.createCard({
-        id: randomUUID(), productSlug: slug, boardId, column: "intake",
-        kind: oneOf(body.kind, CARD_KINDS, "kind"),
-        priority: body.priority === undefined ? "none" : oneOf(body.priority, PRIORITIES, "priority"),
-        title: text(body.title, "title").trim(), body: text(body.body, "description"),
-        paths: body.paths === undefined ? [] : strings(body.paths, "paths"),
-        issue: null, route: manifest.route, labelSync: "not-applicable"
-      });
-      const json = JSON.stringify({ card: created });
-      store.saveIdempotency(key, requestHash, json);
-      store.recordActivity({
-        productSlug: slug, cardId: created.id, cardTitle: created.title, kind: "card_created", summary: "Created a card."
-      });
-      return json;
-    });
-    res.status(201).type("json").send(response);
-  });
-
-  api.get("/cards/:cardId", (req, res) => {
-    const current = card(req.params.cardId);
-    res.json({ card: current, runs: store.listRunsForCard(current.id, 20) });
-  });
-
-  api.patch("/cards/:cardId", asyncRoute<{ cardId: string }>(async (req, res) => {
-    const current = card(req.params.cardId);
-    const { manifest } = product(current.productSlug);
-    const body = bodyFields(req.body, ["column", "priority", "kind", "title", "body", "boardId", "paths", "route", "planApproval"]);
-    const patch: UpdateCardRequest = {};
-    if (body.column !== undefined) patch.column = oneOf(body.column, COLUMN_IDS, "column");
-    if (body.priority !== undefined) patch.priority = oneOf(body.priority, PRIORITIES, "priority");
-    if (body.kind !== undefined) patch.kind = oneOf(body.kind, CARD_KINDS, "kind");
-    if (body.title !== undefined) patch.title = text(body.title, "title").trim();
-    if (body.body !== undefined) patch.body = text(body.body, "description", true);
-    if (body.boardId !== undefined) patch.boardId = board(current.productSlug, text(body.boardId, "board")).id;
-    if (body.paths !== undefined) patch.paths = strings(body.paths, "paths");
-    if (body.planApproval !== undefined) {
-      // "pending" is set only by a finished plan run; clients may approve or clear.
-      patch.planApproval = oneOf(body.planApproval, ["none", "approved"] as const, "plan approval");
-    }
-    const contentChanged = (patch.title !== undefined && patch.title !== current.title) ||
-      (patch.body !== undefined && patch.body !== current.body);
-    // Approval needs a fresh Plan Card for the current text: a finished plan run leaves the card
-    // "pending" with a plan artifact; any edit or finished build resets it to "none".
-    if (patch.planApproval === "approved" && (contentChanged ||
-      (current.planApproval !== "approved" && (current.planApproval !== "pending" || !hasPlanCard(current.id))))) {
-      throw new FactoryHttpError(409, "plan_required", PLAN_REQUIRED_MESSAGE);
-    }
-    // Editing the request invalidates any earlier approval or pending plan.
-    if (contentChanged) patch.planApproval = "none";
-    if (body.route !== undefined) {
-      const route = validateManifest({ ...manifest, route: body.route }, allowDemoRoute).route;
-      const changed = JSON.stringify(route) !== JSON.stringify(current.route);
-      const active = changed && store.getActiveRunForCard(current.id);
-      if (active) throw new FactoryHttpError(409, "run_in_progress", `Run ${active.id} is already in progress.`);
-      patch.route = route;
-    }
-
-    let updated = write(() => {
-      const next = store.updateCard(current.id, patch) ?? notFound("Card");
-      const activity = { productSlug: next.productSlug, cardId: next.id, cardTitle: next.title };
-      if (next.column !== current.column) {
-        store.recordActivity({ ...activity, kind: "column_change", summary: "Moved the card.", fromColumn: current.column, toColumn: next.column });
-      }
-      if (next.planApproval === "approved" && current.planApproval !== "approved") {
-        store.recordActivity({ ...activity, kind: "plan_approved", summary: "Approved the plan." });
-      }
-      return next;
-    });
-    if (updated.issue && (updated.column !== current.column || updated.priority !== current.priority || updated.kind !== current.kind)) {
-      let labelSync: Card["labelSync"];
-      try {
-        labelSync = await github.syncCardLabels(manifest, updated);
-      } catch (error) {
-        if (!(error instanceof FactoryHttpError && ["github_unavailable", "github_forbidden"].includes(error.code))) throw error;
-        labelSync = "not-applicable";
-      }
-      const latest = card(updated.id);
-      if (latest.column === updated.column && latest.priority === updated.priority && latest.kind === updated.kind) {
-        updated = store.updateCard(updated.id, { labelSync }) ?? latest;
-      } else {
-        updated = latest;
-      }
-    }
-    res.json({ card: updated });
-  }));
-
-  api.post("/cards/:cardId/publish", asyncRoute<{ cardId: string }>(async (req, res) => {
-    bodyFields(req.body, []);
-    const current = card(req.params.cardId);
-    const { manifest } = product(current.productSlug);
-    if (current.issue) {
-      res.json({ card: current });
-      return;
-    }
-    let pending = publishing.get(current.id);
-    if (!pending) {
-      pending = github.publishCard(manifest, current).then((result) => write(() => {
-        const updated = store.updateCard(current.id, result) ?? notFound("Card");
-        store.recordActivity({
-          productSlug: current.productSlug, cardId: current.id, cardTitle: updated.title,
-          kind: "issue_published", summary: "Published the GitHub issue."
-        });
-        return updated;
-      })).finally(() => publishing.delete(current.id));
-      publishing.set(current.id, pending);
-    }
-    res.json({ card: await pending });
-  }));
-
   api.get("/providers", (_req, res) => res.json({ providers: providers.discover() }));
 
   api.get("/products/:slug/digest/preview", (req, res) => {
@@ -417,6 +246,7 @@ export function createHttp({
     res.json(await digest.send(manifest, cadence));
   }));
 
+  api.use(cardRoutes(store, github, orchestrator, providers));
   api.use(runRoutes(store, orchestrator));
   api.use(() => notFound("Endpoint"));
   app.use("/api", api);

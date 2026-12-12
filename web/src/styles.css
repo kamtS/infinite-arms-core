@@ -532,10 +532,20 @@ dialog.modal {
   flex: 1;
 }
 
+.sign-in {
+  max-width: 420px;
+  margin: 10vh auto;
+  padding: 24px;
+}
+
 .stack {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.run-log {
+  order: 1;
 }
 
 .stack.tight {

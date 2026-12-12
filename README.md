@@ -2,24 +2,24 @@
 
 **Infinite arms. One sign-off.**
 
-Infinite Arms Core is an open-source software factory that wraps any shipped repository with a plain-English Plan Card, an explicit human approval gate, isolated git worktree builds, independent cross-vendor critique, Draft PR delivery, and Resend daily/weekly digests — driven either through its built-in editorial Kanban UI or via **headless plug-in adapters for Trello, Asana, and GitHub Issues**.
+Infinite Arms Core turns a request into a plan you can review, then builds the approved change in an isolated Git worktree. Use the built-in Kanban board, GitHub Issues, Trello or Asana. You can run everything locally and opt into draft pull requests and email digests separately.
 
-## How Infinite Arms Core Differs from Zero-Review Autonomous Factories
+## From card to draft PR
 
-Most autonomous coding loops optimize for unattended commits directly into shared branches. Infinite Arms Core is designed around the opposite premise: **high-leverage parallel execution with a strict human sign-off boundary.**
+1. **Generate a plan.** The planner reads the repository and writes a Plan Card. With approval enabled, live work stops here.
+2. **Review the plan.** Approval applies to the saved document and card scope. Editing the title, description, kind, paths or board requires a new plan. A failed build requires a new approval before retrying.
+3. **Build and check.** Infinite Arms reserves one run per card across the CLI, daemon and server. The builder works on a dedicated branch. The factory checks protected paths, commits the change and runs the matching verification profiles.
+4. **Review the change.** A separate provider checks the diff and verification output. The builder and critic must map to different vendors. If no profile matched, the verification artifact says that no checks ran.
+5. **Choose delivery.** The default is a local PR preview. With publication enabled and a passing verdict, Infinite Arms pushes the reviewed commit to its factory branch and requests a draft PR. Merging and deployment stay with you.
 
-- **Never pushes to `main`.** Every build runs inside an isolated git worktree on a dedicated branch.
-- **Never auto-merges.** Every completed build stops at a **Draft Pull Request** with verification logs and an independent critic verdict attached.
-- **Never deploys.** Deployment commands (such as `git push`, `npm publish`, cloud CLI deploys) are explicitly blocked by `rules.denyCommands` and protected path globs.
-- **Never mutates repository labels by default.** GitHub integration ships with `labelPolicy: "read-only"` so Infinite Arms Core never pollutes your existing issue tracker unless you explicitly opt in.
-- **Cross-vendor critique by construction.** The manifest schema rejects configurations where the builder and reviewer resolve to the same underlying model vendor (for example, `claude` and `anthropic`, or `codex` and `openai`).
+GitHub labels default to `read-only`. Only use live mode with repositories, verification commands and runners you trust. See the [execution boundaries](SECURITY.md) and [upgrade notes](docs/SELF_HOSTING.md#upgrading-an-existing-installation).
 
 ## Quick Start
 
-Requires **Node.js 22+** and **git**.
+Requires **Node.js 22.13+**, **npm** and **git**. Draft PR publication also requires authenticated Git and the GitHub CLI (`gh`).
 
 ```bash
-npm install
+npm ci
 ```
 
 ### 1. Zero-token Demo Mode (fastest way to explore)
@@ -30,13 +30,18 @@ Starts the API (`http://127.0.0.1:4317`) and editorial Kanban UI (`http://127.0.
 npm run dev:demo
 ```
 
+Open a demo card, choose **Generate plan**, read the artifact and click **Approve plan**. Choose **Start run** to see the simulated diff, verification results, critic verdict and PR preview.
+
 ### 2. Disposable Local Sandbox Repo
 
 Generate a self-contained local git repository (`data/sandbox-repo`) with a deliberate bug in `src/health.mjs` and a protected zone in `protected/billing.mjs` to test real worktrees, verification commands, critic reviews, and guardrail refusals safely:
 
 ```bash
-node scripts/create-sandbox.mjs --reset
+node scripts/create-sandbox.mjs
+cp -n data/sandbox.factory.config.json configs/
 ```
+
+Use `--reset` only when you want to discard work in the sandbox. Start the server in live mode to use real worktrees and local runners.
 
 ### 3. Live Local Mode (BYO Subscription Runners)
 
@@ -61,6 +66,8 @@ npm run infinite-arms -- daemon --once
 # Headless HTTP/SSE API server only (no web UI static assets mounted)
 npm run dev:headless
 ```
+
+A live dry run uses real runners, writes to a worktree and can update the configured board. It skips the branch push and draft PR. Use `--demo` for simulated execution. Use `--publish-pr` to request publication. If both delivery flags are present, `--dry-run` wins.
 
 ## Supported Runtimes
 

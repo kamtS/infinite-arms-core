@@ -386,6 +386,14 @@ describe("parseManifest security & rejection cases", () => {
     expect(() => parseManifest(demoRaw, { allowDemoRoute: true })).not.toThrow();
   });
 
+  it("rejects a simulated reviewer on a live route", () => {
+    const raw = makeValidRawManifest();
+    raw.route = {
+      planner: { provider: "claude" }, builder: { provider: "codex" }, reviewer: { provider: "demo" }
+    };
+    expect(() => parseManifest(raw)).toThrow(/demo mode/);
+  });
+
   it("rejects builder and reviewer resolving to the same underlying vendor", () => {
     const sameVendorPairs: Array<[ProviderId, ProviderId]> = [
       ["claude", "anthropic"],

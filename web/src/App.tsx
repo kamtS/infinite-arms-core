@@ -1,15 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Sun, Moon, Eye, EyeOff, Plus, Mail, Cpu } from "lucide-react";
-import type {
-  BoardWithCounts,
-  Card,
-  CardKind,
-  ColumnId,
-  ProductDetailResponse,
-  ProductSummary,
-  ProviderHealth,
-  RouteConfig
-} from "@infinite-arms/shared";
+import type { CardKind, ProviderHealth } from "@infinite-arms/shared";
+import { useWorkspace } from "./workspace";
 import { api, errorMessage } from "./api";
 import { BoardModal } from "./board-modal";
 import { CardDrawer } from "./card-drawer";
@@ -42,7 +34,7 @@ function readUrl(): UrlSelection {
   };
 }
 
-function writeUrl(next: { product: string | null; board: string; card: string | null }): void {
+function writeUrl(next: UrlSelection): void {
   const params = new URLSearchParams();
   if (next.product) params.set("product", next.product);
   if (next.board && next.board !== "global") params.set("board", next.board);
@@ -56,23 +48,11 @@ export function App() {
   const initial = useMemo(() => readUrl(), []);
   const [theme, setTheme] = useState<ThemeName>(() => readTheme());
   const [clientView, setClientView] = useState<boolean>(() => readClientView());
-  const [mode, setMode] = useState<"demo" | "live">("live");
-
-  const [products, setProducts] = useState<ProductSummary[]>([]);
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(initial.product);
-  const [productDetail, setProductDetail] = useState<ProductDetailResponse | null>(null);
-  const [boards, setBoards] = useState<BoardWithCounts[]>([]);
-  const [selectedBoard, setSelectedBoard] = useState<string>(initial.board);
-  const [cards, setCards] = useState<Card[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
 
-  const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
   const [providersBusy, setProvidersBusy] = useState(false);
   const [providersError, setProvidersError] = useState<string | null>(null);
-  const [pageError, setPageError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [columnErrors, setColumnErrors] = useState<Partial<Record<ColumnId, string>>>({});
 
   const [openCardId, setOpenCardId] = useState<string | null>(initial.card);
   const [intakeKind, setIntakeKind] = useState<CardKind | null>(null);
@@ -89,6 +69,18 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 4500);
   }, []);
 
+  const {
+    products, selectedSlug, productDetail, boards, selectedBoard, cards, allCards, demo, loading,
+    syncing, pageError, columnErrors, load, retry, selectBoard, syncProduct, moveCard, handleCardUpdated, saveRoute
+  } = useWorkspace(initial, openCardId, showToast);
+  const currentProduct = products.find((item) => item.slug === selectedSlug);
+  const openCardSnapshot = allCards.find((item) => item.id === openCardId) ?? null;
+  const ready = Boolean(selectedSlug) && !loading && !syncing;
+
+  useEffect(() => () => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+  }, []);
+
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
@@ -101,8 +93,9 @@ export function App() {
   }, [clientView]);
 
   useEffect(() => {
+    if (loading) return;
     writeUrl({ product: selectedSlug, board: selectedBoard, card: openCardId });
-  }, [selectedSlug, selectedBoard, openCardId]);
+  }, [loading, selectedSlug, selectedBoard, openCardId]);
 
   const loadProviders = useCallback(async () => {
     setProvidersBusy(true);
@@ -117,146 +110,18 @@ export function App() {
     }
   }, []);
 
-  const loadProductWorkspace = useCallback(
-    async (slug: string, preferredBoard: string) => {
-      const [detailRes, boardsRes] = await Promise.all([api.product(slug), api.boards(slug)]);
-      const nextBoard = boardsRes.boards.some((b) => b.id === preferredBoard)
-        ? preferredBoard
-        : "global";
-      const cardsRes = await api.cards(slug, nextBoard);
-      setProductDetail(detailRes);
-      setBoards(boardsRes.boards);
-      setSelectedBoard(nextBoard);
-      setCards(cardsRes.cards);
-      setColumnErrors({});
-    },
-    []
-  );
-
-  const refreshAll = useCallback(
-    async (preferredSlug?: string | null, preferredBoard?: string) => {
-      setLoading(true);
-      setPageError(null);
-      try {
-        const [healthRes, productsRes] = await Promise.all([api.health(), api.products()]);
-        setMode(healthRes.mode);
-        setProducts(productsRes.products);
-        const slugToUse =
-          (preferredSlug && productsRes.products.some((p) => p.slug === preferredSlug)
-            ? preferredSlug
-            : null) ??
-          productsRes.products[0]?.slug ??
-          null;
-        setSelectedSlug(slugToUse);
-        if (slugToUse) {
-          await loadProductWorkspace(slugToUse, preferredBoard ?? selectedBoard);
-        } else {
-          setProductDetail(null);
-          setBoards([]);
-          setCards([]);
-        }
-      } catch (err) {
-        setPageError(errorMessage(err));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [loadProductWorkspace, selectedBoard]
-  );
-
   useEffect(() => {
-    void refreshAll(initial.product, initial.board);
     void loadProviders();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadProviders]);
 
-  const currentProduct = useMemo(
-    () => products.find((p) => p.slug === selectedSlug) ?? null,
-    [products, selectedSlug]
-  );
-
-  const openCardSnapshot = useMemo(
-    () => (openCardId ? cards.find((c) => c.id === openCardId) ?? null : null),
-    [cards, openCardId]
-  );
-
-  async function selectProduct(slug: string) {
+  function selectProduct(slug: string) {
     if (slug === "__wrap__") {
       setWrapOpen(true);
       return;
     }
-    setSelectedSlug(slug);
     setOpenCardId(null);
-    setLoading(true);
-    setPageError(null);
-    try {
-      await loadProductWorkspace(slug, selectedBoard);
-    } catch (err) {
-      setPageError(errorMessage(err));
-    } finally {
-      setLoading(false);
-    }
+    void load(slug, selectedBoard);
   }
-
-  async function selectBoard(boardId: string) {
-    if (!selectedSlug) return;
-    setSelectedBoard(boardId);
-    setColumnErrors({});
-    try {
-      const cardsRes = await api.cards(selectedSlug, boardId);
-      setCards(cardsRes.cards);
-    } catch (err) {
-      setPageError(errorMessage(err));
-    }
-  }
-
-  async function syncProduct() {
-    if (!selectedSlug || syncing) return;
-    setSyncing(true);
-    setPageError(null);
-    try {
-      const res = await api.sync(selectedSlug);
-      await loadProductWorkspace(selectedSlug, selectedBoard);
-      const productsRes = await api.products();
-      setProducts(productsRes.products);
-      showToast(
-        `Synced ${res.totalOpenIssues} open issue${res.totalOpenIssues === 1 ? "" : "s"} (${res.imported} new, ${res.updated} updated).`
-      );
-    } catch (err) {
-      setPageError(errorMessage(err));
-    } finally {
-      setSyncing(false);
-    }
-  }
-
-  async function moveCard(card: Card, column: ColumnId) {
-    if (card.column === column || !selectedSlug) return;
-    const previous = cards;
-    setColumnErrors((prev) => ({ ...prev, [column]: undefined, [card.column]: undefined }));
-    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, column } : c)));
-    try {
-      const updated = await api.updateCard(card.id, { column });
-      setCards((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-      const boardsRes = await api.boards(selectedSlug);
-      setBoards(boardsRes.boards);
-    } catch (err) {
-      setCards(previous);
-      setColumnErrors((prev) => ({ ...prev, [column]: errorMessage(err) }));
-    }
-  }
-
-  function handleCardUpdated(updated: Card) {
-    setCards((prev) => {
-      const exists = prev.some((c) => c.id === updated.id);
-      if (exists) return prev.map((c) => (c.id === updated.id ? updated : c));
-      return [updated, ...prev];
-    });
-    if (selectedSlug) {
-      void api.boards(selectedSlug).then((res) => setBoards(res.boards)).catch(() => undefined);
-    }
-  }
-
-  const demo = mode === "demo";
 
   return (
     <div className="shell">
@@ -274,7 +139,7 @@ export function App() {
                 <select
                   className="product-select"
                   value={selectedSlug ?? ""}
-                  onChange={(event) => void selectProduct(event.target.value)}
+                  onChange={(event) => selectProduct(event.target.value)}
                 >
                   {products.map((p) => (
                     <option key={p.slug} value={p.slug}>
@@ -332,13 +197,14 @@ export function App() {
                 type="button"
                 className={selectedBoard === b.id ? "board-tab active" : "board-tab"}
                 aria-current={selectedBoard === b.id ? "page" : undefined}
-                onClick={() => void selectBoard(b.id)}
+                disabled={loading || syncing}
+                onClick={() => selectBoard(b.id)}
               >
                 <span>{b.name}</span>
                 <span className="count">{b.total}</span>
               </button>
             ))}
-            {!clientView && selectedSlug ? (
+            {!clientView && ready ? (
               <button
                 type="button"
                 className="ghost board-add"
@@ -352,12 +218,12 @@ export function App() {
           </nav>
 
           <div className="actions-group">
-            {selectedSlug ? (
+            {selectedSlug && !loading ? (
               <>
                 <button
                   type="button"
                   className="ghost"
-                  aria-label="Sync GitHub"
+                  aria-label="Sync board"
                   disabled={syncing}
                   onClick={() => void syncProduct()}
                   title={syncedLabel(productDetail?.lastSyncedAt)}
@@ -367,6 +233,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  disabled={syncing || loading}
                   aria-label="Report bug"
                   onClick={() => setIntakeKind("bug")}
                 >
@@ -375,6 +242,7 @@ export function App() {
                 <button
                   type="button"
                   className="primary"
+                  disabled={syncing || loading}
                   aria-label="Request feature"
                   onClick={() => setIntakeKind("feature")}
                 >
@@ -384,6 +252,7 @@ export function App() {
                   <button
                     type="button"
                     className="ghost"
+                    disabled={syncing || loading}
                     aria-label="Add chore"
                     onClick={() => setIntakeKind("chore")}
                   >
@@ -393,6 +262,7 @@ export function App() {
                 <button
                   type="button"
                   className="ghost"
+                  disabled={syncing || loading}
                   aria-label="Digest"
                   onClick={() => setDigestOpen(true)}
                 >
@@ -405,6 +275,7 @@ export function App() {
               <button
                 type="button"
                 className="ghost"
+                disabled={syncing || loading}
                 aria-label="Runtimes"
                 onClick={() => {
                   setProvidersOpen(true);
@@ -421,13 +292,23 @@ export function App() {
 
       {demo ? (
         <div className="notice-bar" role="status">
-          Demo mode is active — simulated runners and in-memory GitHub issues; no repo or remote changes are made.
+          Demo mode uses simulated runners and sample issues. Changes stay on this server.
         </div>
       ) : null}
 
       {pageError ? (
         <div className="notice-bar error" role="alert">
-          {pageError}
+          {pageError}{" "}
+          <button type="button" onClick={() => void retry()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {openCardId && selectedSlug && !loading && !openCardSnapshot ? (
+        <div className="notice-bar error" role="alert">
+          This card is unavailable in the selected product.{" "}
+          <button type="button" onClick={() => setOpenCardId(null)}>Dismiss</button>
         </div>
       ) : null}
 
@@ -438,9 +319,9 @@ export function App() {
       ) : null}
 
       <main className="main">
-        {loading && cards.length === 0 ? (
-          <p className="empty-page">Loading board…</p>
-        ) : !selectedSlug ? (
+        {loading || syncing ? (
+          <p className="empty-page">{syncing ? "Syncing board…" : "Loading board…"}</p>
+        ) : !selectedSlug && pageError ? null : !selectedSlug ? (
           <div className="empty-page">
             <p>No product is wrapped yet.</p>
             <button type="button" className="primary" onClick={() => setWrapOpen(true)}>
@@ -472,10 +353,10 @@ export function App() {
         />
       ) : null}
 
-      {openCardId ? (
+      {openCardId && openCardSnapshot ? (
         <CardDrawer
-          cardId={openCardId}
-          snapshot={openCardSnapshot}
+          key={openCardId}
+          card={openCardSnapshot}
           clientView={clientView}
           demo={demo}
           checkoutExists={productDetail?.checkoutExists ?? false}
@@ -495,23 +376,7 @@ export function App() {
           busy={providersBusy}
           onClose={() => setProvidersOpen(false)}
           onRefresh={() => void loadProviders()}
-          onSaveRoute={
-            selectedSlug
-              ? async (route: RouteConfig, applyToIdleCards: boolean) => {
-                  const res = await api.updateProductRoute(selectedSlug, { route, applyToIdleCards });
-                  setProductDetail((prev) => (prev ? { ...prev, manifest: res.manifest } : prev));
-                  if (applyToIdleCards) {
-                    const cardsRes = await api.cards(selectedSlug, selectedBoard);
-                    setCards(cardsRes.cards);
-                  }
-                  const cardNote =
-                    applyToIdleCards && res.updatedCards > 0
-                      ? ` (${res.updatedCards} card${res.updatedCards === 1 ? "" : "s"} updated${res.skippedActiveCards ? `, ${res.skippedActiveCards} active skipped` : ""})`
-                      : "";
-                  showToast(`Saved default route for ${currentProduct?.name ?? selectedSlug}${cardNote}.`);
-                }
-              : undefined
-          }
+          onSaveRoute={selectedSlug ? saveRoute : undefined}
         />
       ) : null}
 
@@ -524,7 +389,7 @@ export function App() {
           onClose={() => setWrapOpen(false)}
           onCreated={async (slug) => {
             setWrapOpen(false);
-            await refreshAll(slug, "global");
+            await load(slug, "global", true);
             showToast(`Wrapped ${slug}.`);
           }}
         />
@@ -536,7 +401,7 @@ export function App() {
           onClose={() => setBoardModalOpen(false)}
           onCreated={async (boardId) => {
             setBoardModalOpen(false);
-            await loadProductWorkspace(selectedSlug, boardId);
+            await load(selectedSlug, boardId);
             showToast("Feature board created.");
           }}
         />

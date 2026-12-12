@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { sanitizeOutput, scrubEnv } from "../providers/cli.js";
 
@@ -119,11 +119,12 @@ export function linkDependencies(checkout: string, worktreePath: string, relDirs
   for (const rel of new Set(["." , ...relDirs])) {
     const src = path.resolve(checkout, rel, "node_modules");
     const dest = path.resolve(worktreePath, rel, "node_modules");
-    if (!dest.startsWith(worktreePath + path.sep)) continue;
+    if (!dest.startsWith(path.resolve(worktreePath) + path.sep)) continue;
     if (!existsSync(src) || existsSync(dest)) continue;
     try {
       if (!lstatSync(src).isDirectory()) continue;
-      mkdirSync(path.dirname(dest), { recursive: true });
+      // Never create missing directories through a repository symlink.
+      if (!insideWorktree(worktreePath, path.dirname(dest))) continue;
       symlinkSync(src, dest, "dir");
       linked.push(path.relative(worktreePath, dest).split(path.sep).join("/"));
     } catch {
@@ -131,6 +132,16 @@ export function linkDependencies(checkout: string, worktreePath: string, relDirs
     }
   }
   return linked;
+}
+
+/** Resolve existing directories on disk, including any symlinked parents. */
+export function insideWorktree(root: string, directory: string): boolean {
+  try {
+    const rel = path.relative(realpathSync(root), realpathSync(directory));
+    return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 /** Paths from `git status --porcelain=v1 -z`, including both sides of renames. */
@@ -156,12 +167,13 @@ export function parsePorcelainZ(raw: string): string[] {
  * diff. Taken before and after read-only phases to catch unauthorised edits.
  */
 export async function snapshotWorktree(dir: string, ignore: string[] = []): Promise<string> {
-  const head = (await git(dir, ["rev-parse", "HEAD"])).stdout.trim();
-  const status = await git(dir, ["status", "--porcelain=v1", "--untracked-files=all", "-z"]);
-  const paths = parsePorcelainZ(status.stdout).filter((p) => !isIgnored(p, ignore));
-  const diff = await git(dir, ["diff", "HEAD", "--binary"]);
-  const diffHash = createHash("sha256").update(diff.stdout).digest("hex");
-  return JSON.stringify({ head, status: status.stdout.split("\0").filter((e) => e && !isIgnored(e.slice(3), ignore)), paths, diffHash });
+  const head = await headSha(dir);
+  const branch = await currentBranch(dir);
+  const status = await gitOk(dir, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], "Reading git status");
+  const paths = parsePorcelainZ(status).filter((p) => !isIgnored(p, ignore));
+  const diff = await gitOk(dir, ["diff", "HEAD", "--binary"], "Reading worktree contents");
+  const diffHash = createHash("sha256").update(diff).digest("hex");
+  return JSON.stringify({ head, branch, status: status.split("\0").filter((e) => e && !isIgnored(e.slice(3), ignore)), paths, diffHash });
 }
 
 export function describeSnapshotChange(before: string, after: string): string {
@@ -181,12 +193,15 @@ function isIgnored(p: string, ignore: string[]): boolean {
   return ignore.some((i) => p === i || p.startsWith(`${i}/`));
 }
 
+export async function committedFiles(dir: string, baseSha: string): Promise<string[]> {
+  const names = await gitOk(dir, ["diff", "--name-only", "--no-renames", "-z", `${baseSha}...HEAD`], "Listing committed changes");
+  return names.split("\0").filter(Boolean).sort();
+}
+
 /** Every path changed since the base: committed, staged, unstaged and untracked. */
 export async function changedFiles(dir: string, baseSha: string, ignore: string[] = []): Promise<string[]> {
-  const committed = await gitOk(dir, ["diff", "--name-only", "--no-renames", "-z", `${baseSha}...HEAD`], "Listing committed changes");
+  const set = new Set(await committedFiles(dir, baseSha));
   const status = await gitOk(dir, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], "Reading git status");
-  const set = new Set<string>();
-  for (const p of committed.split("\0")) if (p) set.add(p);
   for (const p of parsePorcelainZ(status)) set.add(p);
   return [...set].filter((p) => !isIgnored(p, ignore)).sort();
 }
@@ -196,8 +211,7 @@ export async function diffStat(dir: string, baseSha: string): Promise<string> {
 }
 
 export async function fullDiff(dir: string, baseSha: string): Promise<string> {
-  const res = await git(dir, ["diff", `${baseSha}...HEAD`]);
-  return res.code === 0 ? res.stdout : "";
+  return gitOk(dir, ["diff", `${baseSha}...HEAD`], "Reading the change for review");
 }
 
 export async function currentBranch(dir: string): Promise<string> {
@@ -208,9 +222,11 @@ export async function headSha(dir: string): Promise<string> {
   return (await gitOk(dir, ["rev-parse", "HEAD"], "Reading HEAD")).trim();
 }
 
-export async function isAncestor(dir: string, ancestor: string, descendant = "HEAD"): Promise<boolean> {
-  const res = await git(dir, ["merge-base", "--is-ancestor", ancestor, descendant]);
-  return res.code === 0;
+/** A passing check must describe the same commit the reviewer and publisher see. */
+export async function matchesCommit(dir: string, branch: string, sha: string): Promise<boolean> {
+  if (await currentBranch(dir) !== branch || await headSha(dir) !== sha) return false;
+  const status = await gitOk(dir, ["status", "--porcelain=v1", "--untracked-files=no"], "Checking tracked changes");
+  return !status;
 }
 
 /** Stage everything except the excluded paths and commit. Returns false when there was nothing to commit. */
@@ -219,6 +235,7 @@ export async function commitAll(dir: string, message: string, exclude: string[] 
   await gitOk(dir, ["add", "-A", "--", ...pathspec], "Staging changes");
   const staged = await git(dir, ["diff", "--cached", "--quiet"]);
   if (staged.code === 0) return false;
+  if (staged.code !== 1) throw new WorktreeError("Could not inspect staged changes.");
   const commit = await git(dir, ["commit", "-m", message], { timeoutMs: 5 * 60_000 });
   if (commit.code !== 0) {
     // Retry with a neutral identity only when the repo has none configured.

@@ -477,6 +477,9 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
     if (!PROVIDER_IDS.includes(provider)) {
       throw new FactoryConfigError(`Unknown provider "${provider}"`, `$.route.${role}.provider`);
     }
+    if (provider === "demo" && !options.allowDemoRoute) {
+      throw new FactoryConfigError("The demo runner requires demo mode", `$.route.${role}.provider`);
+    }
     const model =
       slotObj.model === null || slotObj.model === undefined
         ? null
