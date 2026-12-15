@@ -99,6 +99,12 @@ Use the built-in Kanban UI or plug Infinite Arms Core directly into the board yo
 
 See **[docs/BOARD_ADAPTERS.md](docs/BOARD_ADAPTERS.md)** for full Trello, Asana, and GitHub Issues setup instructions, column mapping, and `board.approvers` security configuration.
 
+## Drop-In Support Ticket Module
+
+Drop an isolated Shadow DOM support button into any product and route user feedback straight into your connected repository's Issues (or the built-in SQLite queue), with automatic duplicate grouping, Impact × Effort quick-win scoring, and a tunable triage dial.
+
+Open the **Support** drawer in the Infinite Arms UI to tune triage thresholds, fire test tickets, and copy drop-in widget + server relay snippets (Next.js, Express, or Cloudflare Worker). See **[docs/SUPPORT_WIDGET.md](docs/SUPPORT_WIDGET.md)** for full setup and security details.
+
 ## Self-Hosting & Deployment
 
 Infinite Arms Core runs locally on a workstation, inside Docker Compose (bound to `127.0.0.1:4317` by default), or headless on a private VPS behind a VPN/reverse proxy with bearer-token authentication.

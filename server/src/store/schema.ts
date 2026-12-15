@@ -119,3 +119,10 @@ ALTER TABLE runs ADD COLUMN plan_digest TEXT;
 UPDATE cards SET plan_approval = 'none' WHERE plan_approval <> 'none';
 PRAGMA user_version = 2;
 `;
+
+// Version 3 adds optional support triage & grouping metadata onto cards without
+// touching existing approvals, runs, or artifacts.
+export const supportMetadataMigration = `
+ALTER TABLE cards ADD COLUMN support_json TEXT;
+PRAGMA user_version = 3;
+`;

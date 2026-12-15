@@ -170,6 +170,14 @@ class LiveGithubGateway implements GithubGateway {
       throw githubError(error);
     }
   }
+
+  async commentOnIssue(manifest: FactoryManifest, issueNumber: number, body: string): Promise<void> {
+    try {
+      await this.client.request(`${this.repoPath(manifest)}/issues/${issueNumber}/comments`, "POST", { body });
+    } catch (error) {
+      throw githubError(error);
+    }
+  }
 }
 
 // Generic demo issues for the bundled examples (see examples/*.factory.config.json).
@@ -237,6 +245,10 @@ export class DemoGithubGateway implements GithubGateway {
 
   async countOpenFactoryPrs(): Promise<number> {
     return 0;
+  }
+
+  async commentOnIssue(_manifest: FactoryManifest, _issueNumber: number, _body: string): Promise<void> {
+    // Demo mode records grouped reports locally on the card body.
   }
 }
 

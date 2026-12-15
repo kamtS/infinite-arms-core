@@ -17,6 +17,24 @@ import {
   RouteRole,
   canonicalVendor
 } from "./domain.js";
+import {
+  SUPPORT_BRANDING_MODES,
+  SUPPORT_EFFORTS,
+  SUPPORT_IMPACTS,
+  SUPPORT_SINK_KINDS,
+  SUPPORT_TRIAGE_MODES,
+  SUPPORT_TRIGGER_MODES,
+  SUPPORT_WIDGET_POSITIONS,
+  defaultSupportConfig,
+  type SupportBrandingMode,
+  type SupportConfig,
+  type SupportEffort,
+  type SupportImpact,
+  type SupportSinkKind,
+  type SupportTriageMode,
+  type SupportTriggerMode,
+  type SupportWidgetPosition
+} from "./support.js";
 
 export class FactoryConfigError extends Error {
   constructor(
@@ -90,12 +108,14 @@ export interface FactoryManifest {
   boards: BoardDef[];
   route: RouteConfig;
   digest: DigestConfig;
+  support: SupportConfig;
 }
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const LABEL_POLICIES: readonly LabelPolicy[] = ["read-only", "sync-existing", "manage"];
 const ROUTE_ROLES: readonly RouteRole[] = ["planner", "builder", "reviewer"];
+const ACCENT_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -278,6 +298,176 @@ function parseBoardAdapterConfig(v: unknown, path: string): BoardAdapterConfig {
   return { adapter, externalId, columnMap, approvers, pollIntervalSeconds, autoPlanIntake };
 }
 
+function parseSupportConfig(v: unknown, path: string): SupportConfig {
+  const defaults = defaultSupportConfig();
+  if (v === undefined) return defaults;
+  const obj = assertObject(v, path, [
+    "enabled",
+    "sink",
+    "sourceLabel",
+    "requireIdentity",
+    "triage",
+    "widget"
+  ]);
+  const enabled =
+    obj.enabled === undefined
+      ? defaults.enabled
+      : typeof obj.enabled === "boolean"
+        ? obj.enabled
+        : (() => {
+            throw new FactoryConfigError("enabled must be boolean", `${path}.enabled`);
+          })();
+  const sink =
+    obj.sink === undefined
+      ? defaults.sink
+      : (assertString(obj.sink, `${path}.sink`) as SupportSinkKind);
+  if (!SUPPORT_SINK_KINDS.includes(sink)) {
+    throw new FactoryConfigError(`Invalid support sink "${sink}"`, `${path}.sink`);
+  }
+  const sourceLabel =
+    obj.sourceLabel === undefined
+      ? defaults.sourceLabel
+      : assertString(obj.sourceLabel, `${path}.sourceLabel`).trim();
+  if (sourceLabel.length > 50 || /\s/.test(sourceLabel)) {
+    throw new FactoryConfigError("sourceLabel must be a single token up to 50 chars", `${path}.sourceLabel`);
+  }
+  const requireIdentity =
+    obj.requireIdentity === undefined
+      ? defaults.requireIdentity
+      : typeof obj.requireIdentity === "boolean"
+        ? obj.requireIdentity
+        : (() => {
+            throw new FactoryConfigError("requireIdentity must be boolean", `${path}.requireIdentity`);
+          })();
+
+  const triage = { ...defaults.triage };
+  if (obj.triage !== undefined) {
+    const tObj = assertObject(obj.triage, `${path}.triage`, [
+      "mode",
+      "minImpactForAutoPlan",
+      "maxEffortForAutoPlan",
+      "minReportsForAutoPlan",
+      "maxAutoPlansPerHour",
+      "similarityThreshold"
+    ]);
+    if (tObj.mode !== undefined) {
+      const mode = assertString(tObj.mode, `${path}.triage.mode`) as SupportTriageMode;
+      if (!SUPPORT_TRIAGE_MODES.includes(mode)) {
+        throw new FactoryConfigError(`Invalid triage mode "${mode}"`, `${path}.triage.mode`);
+      }
+      triage.mode = mode;
+    }
+    if (tObj.minImpactForAutoPlan !== undefined) {
+      const impact = assertString(tObj.minImpactForAutoPlan, `${path}.triage.minImpactForAutoPlan`) as SupportImpact;
+      if (!SUPPORT_IMPACTS.includes(impact)) {
+        throw new FactoryConfigError(`Invalid impact "${impact}"`, `${path}.triage.minImpactForAutoPlan`);
+      }
+      triage.minImpactForAutoPlan = impact;
+    }
+    if (tObj.maxEffortForAutoPlan !== undefined) {
+      const effort = assertString(tObj.maxEffortForAutoPlan, `${path}.triage.maxEffortForAutoPlan`) as SupportEffort;
+      if (!SUPPORT_EFFORTS.includes(effort)) {
+        throw new FactoryConfigError(`Invalid effort "${effort}"`, `${path}.triage.maxEffortForAutoPlan`);
+      }
+      triage.maxEffortForAutoPlan = effort;
+    }
+    if (tObj.minReportsForAutoPlan !== undefined) {
+      if (
+        typeof tObj.minReportsForAutoPlan !== "number" ||
+        !Number.isInteger(tObj.minReportsForAutoPlan) ||
+        tObj.minReportsForAutoPlan < 1 ||
+        tObj.minReportsForAutoPlan > 100
+      ) {
+        throw new FactoryConfigError(
+          "minReportsForAutoPlan must be an integer between 1 and 100",
+          `${path}.triage.minReportsForAutoPlan`
+        );
+      }
+      triage.minReportsForAutoPlan = tObj.minReportsForAutoPlan;
+    }
+    if (tObj.maxAutoPlansPerHour !== undefined) {
+      if (
+        typeof tObj.maxAutoPlansPerHour !== "number" ||
+        !Number.isInteger(tObj.maxAutoPlansPerHour) ||
+        tObj.maxAutoPlansPerHour < 0 ||
+        tObj.maxAutoPlansPerHour > 100
+      ) {
+        throw new FactoryConfigError(
+          "maxAutoPlansPerHour must be an integer between 0 and 100",
+          `${path}.triage.maxAutoPlansPerHour`
+        );
+      }
+      triage.maxAutoPlansPerHour = tObj.maxAutoPlansPerHour;
+    }
+    if (tObj.similarityThreshold !== undefined) {
+      if (
+        typeof tObj.similarityThreshold !== "number" ||
+        !Number.isFinite(tObj.similarityThreshold) ||
+        tObj.similarityThreshold < 0.1 ||
+        tObj.similarityThreshold > 0.95
+      ) {
+        throw new FactoryConfigError(
+          "similarityThreshold must be a number between 0.1 and 0.95",
+          `${path}.triage.similarityThreshold`
+        );
+      }
+      triage.similarityThreshold = tObj.similarityThreshold;
+    }
+  }
+
+  const widget = { ...defaults.widget };
+  if (obj.widget !== undefined) {
+    const wObj = assertObject(obj.widget, `${path}.widget`, [
+      "trigger",
+      "position",
+      "branding",
+      "label",
+      "accentColor"
+    ]);
+    if (wObj.trigger !== undefined) {
+      const trigger = assertString(wObj.trigger, `${path}.widget.trigger`) as SupportTriggerMode;
+      if (!SUPPORT_TRIGGER_MODES.includes(trigger)) {
+        throw new FactoryConfigError(`Invalid widget trigger "${trigger}"`, `${path}.widget.trigger`);
+      }
+      widget.trigger = trigger;
+    }
+    if (wObj.position !== undefined) {
+      const position = assertString(wObj.position, `${path}.widget.position`) as SupportWidgetPosition;
+      if (!SUPPORT_WIDGET_POSITIONS.includes(position)) {
+        throw new FactoryConfigError(`Invalid widget position "${position}"`, `${path}.widget.position`);
+      }
+      widget.position = position;
+    }
+    if (wObj.branding !== undefined) {
+      const branding = assertString(wObj.branding, `${path}.widget.branding`) as SupportBrandingMode;
+      if (!SUPPORT_BRANDING_MODES.includes(branding)) {
+        throw new FactoryConfigError(`Invalid widget branding "${branding}"`, `${path}.widget.branding`);
+      }
+      widget.branding = branding;
+    }
+    if (wObj.label !== undefined) {
+      const label = assertString(wObj.label, `${path}.widget.label`).trim();
+      if (label.length > 32) {
+        throw new FactoryConfigError("label must be at most 32 characters", `${path}.widget.label`);
+      }
+      widget.label = label;
+    }
+    if (wObj.accentColor !== undefined) {
+      if (wObj.accentColor === null || wObj.accentColor === "") {
+        widget.accentColor = null;
+      } else {
+        const color = assertString(wObj.accentColor, `${path}.widget.accentColor`).trim();
+        if (!ACCENT_COLOR_RE.test(color)) {
+          throw new FactoryConfigError("accentColor must be a hex color like #1f4d3a", `${path}.widget.accentColor`);
+        }
+        widget.accentColor = color;
+      }
+    }
+  }
+
+  return { enabled, sink, sourceLabel, requireIdentity, triage, widget };
+}
+
 export function parseManifest(raw: unknown, options: ParseManifestOptions = {}): FactoryManifest {
   const root = assertObject(raw, "$", [
     "schema",
@@ -288,7 +478,8 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
     "verify",
     "boards",
     "route",
-    "digest"
+    "digest",
+    "support"
   ]);
 
   if (root.schema !== "factory.config/v1") {
@@ -533,6 +724,8 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
       ? null
       : assertString(digestObj.replyToEnv, "$.digest.replyToEnv");
 
+  const support = parseSupportConfig(root.support, "$.support");
+
   return {
     schema: "factory.config/v1",
     product: { slug, name, repo, checkout, defaultBranch },
@@ -553,7 +746,8 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
     verify,
     boards,
     route,
-    digest: { cadences, timezone, toEnv, fromEnv, replyToEnv }
+    digest: { cadences, timezone, toEnv, fromEnv, replyToEnv },
+    support
   };
 }
 

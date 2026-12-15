@@ -5,6 +5,7 @@ import type {
   BoardWithCounts,
   Card,
   CardKind,
+  CardSupportMeta,
   ColumnId,
   DigestPreviewResponse,
   DigestSendResponse,
@@ -38,7 +39,7 @@ export interface ActivityRecord {
   productSlug: string;
   cardId: string;
   cardTitle: string;
-  kind: "column_change" | "run_finished" | "card_created" | "issue_published" | "plan_approved";
+  kind: "column_change" | "run_finished" | "card_created" | "issue_published" | "plan_approved" | "support_ticket" | "support_grouped";
   summary: string;
   fromColumn?: ColumnId;
   toColumn?: ColumnId;
@@ -92,6 +93,7 @@ export interface FactoryStore {
     issue: IssueLink | null;
     route: RouteConfig;
     labelSync: LabelSyncState;
+    support?: CardSupportMeta | null;
   }): Card;
   updateCard(
     cardId: string,
@@ -112,10 +114,12 @@ export interface FactoryStore {
       latestRunStatus: RunStatus | null;
       latestVerdict: "PASS" | "FAIL" | null;
       latestError: string | null;
+      support: CardSupportMeta | null;
     }>
   ): Card | null;
   countOpenPrCards(productSlug: string): number;
   countActiveBuilds(productSlug: string): number;
+  countRecentRuns?(productSlug: string, mode: RunMode, sinceIso: string): number;
 
   // Runs & Events
   listRunsForCard(cardId: string, limit?: number): Run[];
@@ -171,6 +175,7 @@ export interface GithubGateway {
   }>;
   syncCardLabels(manifest: FactoryManifest, card: Card): Promise<LabelSyncState>;
   countOpenFactoryPrs(manifest: FactoryManifest): Promise<number>;
+  commentOnIssue?(manifest: FactoryManifest, issueNumber: number, body: string): Promise<void>;
 }
 
 export interface ProviderRunContext {

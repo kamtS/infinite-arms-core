@@ -1,3 +1,5 @@
+import type { CardSupportMeta } from "./support.js";
+
 export type LabelPolicy = "read-only" | "sync-existing" | "manage";
 export type BoardAdapterKind = "builtin" | "github-issues" | "trello" | "asana";
 export type CardKind = "bug" | "feature" | "chore";
@@ -135,6 +137,7 @@ export interface Card {
   latestRunStatus: RunStatus | null;
   latestVerdict: "PASS" | "FAIL" | null;
   latestError: string | null;
+  support?: CardSupportMeta | null;
   createdAt: string;
   updatedAt: string;
 }

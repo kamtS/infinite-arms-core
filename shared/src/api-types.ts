@@ -15,6 +15,7 @@ import type {
   RunMode
 } from "./domain.js";
 import type { FactoryManifest } from "./manifest.js";
+import type { CardSupportMeta, SupportConfig, SupportTicketSubmission } from "./support.js";
 
 export interface ApiErrorBody {
   error: string;
@@ -156,4 +157,36 @@ export interface DigestSendResponse {
   status: "sent" | "not_configured" | "failed";
   detail: string;
   localCapture: boolean;
+}
+
+export interface UpdateProductSupportRequest {
+  support: SupportConfig;
+}
+
+export interface UpdateProductSupportResponse {
+  manifest: FactoryManifest;
+}
+
+export interface SubmitSupportTicketRequest extends SupportTicketSubmission {}
+
+export interface SubmitSupportTicketResponse {
+  card: Card;
+  grouped: boolean;
+  triage: CardSupportMeta;
+  autoPlanEligible: boolean;
+}
+
+export interface SupportSnippetsResponse {
+  productSlug: string;
+  productName: string;
+  repo: string;
+  support: SupportConfig;
+  widgetScriptPath: string;
+  snippets: {
+    htmlDropdown: string;
+    htmlFloating: string;
+    nextjsRoute: string;
+    expressRoute: string;
+    cloudflareWorker: string;
+  };
 }

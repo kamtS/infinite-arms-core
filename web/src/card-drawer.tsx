@@ -112,6 +112,12 @@ export function CardDrawer({
       {loadError ? <button type="button" onClick={() => void refresh()}>Retry</button> : null}
       <div className="stack">
         {clientView ? <p className="summary-block">{summarizeCardBody(card.body) || "No summary yet."}</p> : null}
+        {card.support ? (
+          <div className="summary-block">
+            <strong>Support triage:</strong> {card.support.triageReason}
+            {card.support.routes.length > 0 ? ` · Routes: ${card.support.routes.join(", ")}` : ""}
+          </div>
+        ) : null}
         <div className="split">
           <label className="field">
             Column
