@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardMatchesBoard, isActiveRunStatus } from "@infinite-arms/shared";
 import type {
-  BoardDef, BoardWithCounts, Card, ColumnId, ProductDetailResponse, ProductSummary, RouteConfig
+  BoardDef, BoardWithCounts, Card, ColumnId, ProductDetailResponse, ProductSummary, RouteConfig, SupportConfig
 } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 
@@ -177,10 +177,20 @@ export function useWorkspace(
     showToast(`Saved default route for ${res.manifest.product.name}${note}.`);
   }
 
+  async function saveSupport(support: SupportConfig) {
+    if (!selectedSlug) return;
+    const res = await api.updateProductSupport(selectedSlug, { support });
+    setWorkspace((current) => {
+      if (current?.detail.manifest.product.slug !== selectedSlug) return current;
+      return { ...current, detail: { ...current.detail, manifest: res.manifest } };
+    });
+    showToast(`Saved support settings for ${res.manifest.product.name}.`);
+  }
+
   return {
     ...view, products, selectedSlug, productDetail, allCards: workspace?.cards ?? [],
     loading, syncing, pageError, columnErrors, demo: mode === "demo",
-    load, syncProduct, moveCard, handleCardUpdated, saveRoute,
+    load, syncProduct, moveCard, handleCardUpdated, saveRoute, saveSupport,
     retry: () => load(lastLoad.current.product, lastLoad.current.board, true),
     selectBoard(id: string) {
       setColumnErrors({});

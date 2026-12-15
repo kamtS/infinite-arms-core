@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, Sun, Moon, Eye, EyeOff, Plus, Mail, Cpu } from "lucide-react";
+import { RefreshCw, Sun, Moon, Eye, EyeOff, Plus, Mail, Cpu, LifeBuoy } from "lucide-react";
 import type { CardKind, ProviderHealth } from "@infinite-arms/shared";
 import { useWorkspace } from "./workspace";
 import { api, errorMessage } from "./api";
@@ -10,6 +10,7 @@ import { boardAdapterLabel, policyLabel, syncedLabel } from "./copy";
 import { DigestDrawer } from "./digest-drawer";
 import { IntakeDrawer } from "./intake";
 import { ProvidersDrawer } from "./providers-drawer";
+import { SupportDrawer } from "./support-drawer";
 import {
   applyClientView,
   applyTheme,
@@ -57,6 +58,7 @@ export function App() {
   const [openCardId, setOpenCardId] = useState<string | null>(initial.card);
   const [intakeKind, setIntakeKind] = useState<CardKind | null>(null);
   const [digestOpen, setDigestOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [wrapOpen, setWrapOpen] = useState(false);
   const [boardModalOpen, setBoardModalOpen] = useState(false);
@@ -71,7 +73,7 @@ export function App() {
 
   const {
     products, selectedSlug, productDetail, boards, selectedBoard, cards, allCards, demo, loading,
-    syncing, pageError, columnErrors, load, retry, selectBoard, syncProduct, moveCard, handleCardUpdated, saveRoute
+    syncing, pageError, columnErrors, load, retry, selectBoard, syncProduct, moveCard, handleCardUpdated, saveRoute, saveSupport
   } = useWorkspace(initial, openCardId, showToast);
   const currentProduct = products.find((item) => item.slug === selectedSlug);
   const openCardSnapshot = allCards.find((item) => item.id === openCardId) ?? null;
@@ -89,6 +91,7 @@ export function App() {
     applyClientView(clientView);
     if (clientView) {
       setProvidersOpen(false);
+      setSupportOpen(false);
     }
   }, [clientView]);
 
@@ -269,6 +272,18 @@ export function App() {
                   <Mail size={16} strokeWidth={1.5} />
                   <span>Digest</span>
                 </button>
+                {!clientView ? (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={syncing || loading}
+                    aria-label="Support widget"
+                    onClick={() => setSupportOpen(true)}
+                  >
+                    <LifeBuoy size={16} strokeWidth={1.5} />
+                    <span>Support</span>
+                  </button>
+                ) : null}
               </>
             ) : null}
             {!clientView ? (
@@ -382,6 +397,18 @@ export function App() {
 
       {digestOpen && selectedSlug ? (
         <DigestDrawer productSlug={selectedSlug} onClose={() => setDigestOpen(false)} />
+      ) : null}
+
+      {supportOpen && !clientView && selectedSlug && productDetail ? (
+        <SupportDrawer
+          productSlug={selectedSlug}
+          productName={productDetail.manifest.product.name}
+          repo={productDetail.manifest.product.repo}
+          support={productDetail.manifest.support}
+          onClose={() => setSupportOpen(false)}
+          onSaveSupport={saveSupport}
+          onCardCaptured={handleCardUpdated}
+        />
       ) : null}
 
       {wrapOpen ? (

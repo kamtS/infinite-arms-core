@@ -1,6 +1,7 @@
 import { isActiveRunStatus, planInputsChanged, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { BoardAdapter, Orchestrator, StartRunOptions } from "../contracts.js";
 import { planScopeDigest } from "../orchestrator/artifacts.js";
+import { isSupportTaggedCard, shouldAutoPlanSupportCard, triageSyncedSupportCard } from "../support/triage.js";
 import { createBoardAdapter, type BoardAdapterDeps } from "./adapter.js";
 import { redactBoardOutput } from "./external.js";
 
@@ -180,9 +181,31 @@ export async function runDaemonTick(deps: DaemonDeps): Promise<DaemonTickSummary
           if (latest.status === "pr_ready" && initialCard.column !== "intake") continue;
         }
 
-        const card = store.getCard(initialCard.id);
+        let card = store.getCard(initialCard.id);
         if (!card || signal?.aborted || (adapter.kind === "github-issues" && card.issue?.state === "closed")) continue;
-        if (manifest.board.autoPlanIntake && card.column === "intake" && card.planApproval === "none") {
+
+        const supportCard = isSupportTaggedCard(manifest, card);
+        if (
+          supportCard &&
+          !card.support &&
+          card.column === "intake" &&
+          manifest.support.enabled &&
+          manifest.support.triage.mode !== "off"
+        ) {
+          const triaged = triageSyncedSupportCard(manifest, card);
+          card = store.updateCard(card.id, {
+            support: triaged.meta,
+            ...(card.priority === "none" ? { priority: triaged.priority } : {})
+          }) ?? card;
+        }
+
+        const recentHourIso = new Date(Date.now() - 3_600_000).toISOString();
+        const recentPlans = store.countRecentRuns?.(slug, "plan", recentHourIso) ?? 0;
+        const canAutoPlan = supportCard
+          ? shouldAutoPlanSupportCard(manifest, card, recentPlans)
+          : manifest.board.autoPlanIntake && card.column === "intake" && card.planApproval === "none";
+
+        if (canAutoPlan) {
           if (latest?.mode === "plan" && (latest.status === "failed" || latest.status === "blocked")
               && store.getIdempotency(checkpointKey(latest, "started"))?.responseJson === runScope(card, manifest)) {
             summary.skipped++;

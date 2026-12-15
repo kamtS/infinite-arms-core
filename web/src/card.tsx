@@ -22,6 +22,7 @@ export function KanbanCard({
 }) {
   const phase = phaseLabel(card.latestRunStatus);
   const plan = planPill(card);
+  const support = card.support ?? null;
   const summary = clientView ? summarizeCardBody(card.body) : "";
 
   return (
@@ -35,10 +36,17 @@ export function KanbanCard({
         <span className="card-title">{card.title}</span>
         <span className="card-meta">{cardMeta(card)}</span>
         {summary ? <span className="card-summary">{summary}</span> : null}
-        {phase || plan || showBlocked(card) || showFail(card) ? (
+        {phase || plan || showBlocked(card) || showFail(card) || support ? (
           <span className="pills">
             {phase ? <span className="pill pill-phase">{phase}</span> : null}
             {plan ? <span className="pill">{plan}</span> : null}
+            {support?.quickWin ? <span className="pill pill-quick-win">Quick win</span> : null}
+            {support && support.reportCount > 1 ? (
+              <span className="pill">{support.reportCount} reports</span>
+            ) : null}
+            {support?.triageStatus === "needs_info" ? (
+              <span className="pill pill-blocked">Needs info</span>
+            ) : null}
             {showBlocked(card) ? <span className="pill pill-blocked">Blocked</span> : null}
             {showFail(card) ? <span className="pill pill-fail">Fail</span> : null}
           </span>

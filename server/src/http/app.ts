@@ -1,4 +1,5 @@
 import { existsSync, statSync } from "node:fs";
+import path from "node:path";
 import express from "express";
 import helmet from "helmet";
 import {
@@ -13,6 +14,7 @@ import { cardRoutes } from "./cards.js";
 import { asyncRoute, FactoryHttpError, jsonErrors, notFound } from "./errors.js";
 import { isLoopbackHostHeader, requireBearer, type RemoteAccess } from "./loopback.js";
 import { runRoutes } from "./runs.js";
+import { supportRoutes } from "./support.js";
 import { bodyFields, invalidBody, oneOf, text, validateManifest, validateRoute } from "./validation.js";
 
 interface HttpDependencies {
@@ -248,8 +250,26 @@ export function createHttp({
 
   api.use(cardRoutes(store, github, orchestrator, providers));
   api.use(runRoutes(store, orchestrator));
+  api.use(supportRoutes(store, github, persist, allowDemoRoute));
   api.use(() => notFound("Endpoint"));
   app.use("/api", api);
+
+  // Serve the standalone Shadow DOM support widget cross-origin so host apps can embed it.
+  app.get("/widget/support.js", (_req, res, next) => {
+    const candidates = [
+      webDist ? path.resolve(webDist, "widget/support.js") : null,
+      path.resolve("web/public/widget/support.js")
+    ].filter((p): p is string => Boolean(p));
+    const scriptPath = candidates.find((p) => existsSync(p));
+    if (!scriptPath) {
+      next();
+      return;
+    }
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.type("application/javascript; charset=utf-8").sendFile(scriptPath);
+  });
+
   if (serveUi && webDist && existsSync(webDist)) app.use(express.static(webDist));
   app.use(() => notFound("Page"));
   app.use(jsonErrors);

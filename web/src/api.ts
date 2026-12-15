@@ -17,11 +17,16 @@ import type {
   Run,
   RunDetailResponse,
   StartRunRequest,
+  SubmitSupportTicketRequest,
+  SubmitSupportTicketResponse,
+  SupportSnippetsResponse,
   SyncResponse,
   UpdateBoardRequest,
   UpdateCardRequest,
   UpdateProductRouteRequest,
   UpdateProductRouteResponse,
+  UpdateProductSupportRequest,
+  UpdateProductSupportResponse,
   WrapProductRequest
 } from "@infinite-arms/shared";
 
@@ -413,5 +418,29 @@ export const api = {
     return request(`${slugPath(slug)}/digest/send`, { method: "POST", json: { cadence } }).then(
       ({ parsed }) => parsed as DigestSendResponse
     );
+  },
+
+  updateProductSupport(slug: string, body: UpdateProductSupportRequest): Promise<UpdateProductSupportResponse> {
+    return request(`${slugPath(slug)}/support`, { method: "PATCH", json: body }).then(
+      ({ parsed }) => parsed as UpdateProductSupportResponse
+    );
+  },
+
+  supportSnippets(slug: string): Promise<SupportSnippetsResponse> {
+    return request(`${slugPath(slug)}/support/snippets`).then(
+      ({ parsed }) => parsed as SupportSnippetsResponse
+    );
+  },
+
+  submitSupportTicket(
+    slug: string,
+    body: SubmitSupportTicketRequest,
+    idempotencyKey = newIdempotencyKey()
+  ): Promise<SubmitSupportTicketResponse> {
+    return request(`${slugPath(slug)}/support/tickets`, {
+      method: "POST",
+      json: body,
+      headers: { "Idempotency-Key": idempotencyKey }
+    }).then(({ parsed }) => parsed as SubmitSupportTicketResponse);
   }
 };

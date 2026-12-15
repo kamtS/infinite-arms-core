@@ -6,7 +6,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, schema } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, schema, supportMetadataMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -40,6 +40,7 @@ function cardFromRow(row: Row): Card {
     prUrl: row.pr_url as Card["prUrl"], labelSync: row.label_sync as Card["labelSync"],
     latestRunStatus: row.latest_run_status as Card["latestRunStatus"],
     latestVerdict: row.latest_verdict as Card["latestVerdict"], latestError: row.latest_error as Card["latestError"],
+    support: row.support_json == null ? null : JSON.parse(row.support_json as string),
     createdAt: row.created_at as string, updatedAt: row.updated_at as string
   };
 }
@@ -75,9 +76,17 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 2) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 3) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
+    if (version < 3) {
+      const cols = db.prepare("PRAGMA table_info(cards)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "support_json")) {
+        db.exec(supportMetadataMigration);
+      } else {
+        db.exec("PRAGMA user_version = 3;");
+      }
+    }
   });
 
   function transaction<T>(write: () => T): T {
@@ -225,11 +234,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       const timestamp = now();
       const row = db.prepare(`INSERT INTO cards
         (id, product_slug, board_id, "column", priority, kind, title, body, paths_json, issue_json,
-          route_json, label_sync, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
+          route_json, label_sync, support_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
         input.id, input.productSlug, input.boardId, input.column, input.priority, input.kind,
         input.title, input.body, JSON.stringify(input.paths), input.issue && JSON.stringify(input.issue),
-        JSON.stringify(input.route), input.labelSync, timestamp, timestamp
+        JSON.stringify(input.route), input.labelSync, input.support ? JSON.stringify(input.support) : null, timestamp, timestamp
       )!;
       return cardFromRow(row);
     },
@@ -244,13 +253,18 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
           boardId: "board_id", column: '"column"', priority: "priority", kind: "kind", title: "title", body: "body",
           paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", planRunId: "plan_run_id", prUrl: "pr_url",
           labelSync: "label_sync", latestRunStatus: "latest_run_status", latestVerdict: "latest_verdict",
-          latestError: "latest_error", updatedAt: "updated_at"
+          latestError: "latest_error", support: "support_json", updatedAt: "updated_at"
         }, cardFromRow, { updatedAt: now() });
       });
     },
     countActiveBuilds(slug) {
       const row = db.prepare(`SELECT COUNT(*) AS total FROM runs
         WHERE product_slug = ? AND status IN ('building', 'verifying', 'reviewing')`).get(slug);
+      return Number(row?.total ?? 0);
+    },
+    countRecentRuns(slug, mode, sinceIso) {
+      const row = db.prepare(`SELECT COUNT(*) AS total FROM runs
+        WHERE product_slug = ? AND mode = ? AND created_at >= ?`).get(slug, mode, sinceIso);
       return Number(row?.total ?? 0);
     },
     countOpenPrCards(slug) {
