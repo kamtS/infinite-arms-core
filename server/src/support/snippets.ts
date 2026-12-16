@@ -8,12 +8,13 @@ export function buildSupportSnippets(manifest: FactoryManifest): SupportSnippets
   const { product, support } = manifest;
   const widget = support.widget;
   const accentAttr = widget.accentColor ? `\n  data-accent="${escapeAttr(widget.accentColor)}"` : "";
+  const inheritFontsAttr = widget.inheritFonts && widget.theme !== "host" ? `\n  data-inherit-fonts="true"` : "";
   const commonAttrs = [
     `data-endpoint="/api/support"`,
     `data-product="${escapeAttr(product.name)}"`,
     `data-label="${escapeAttr(widget.label)}"`,
     `data-branding="${widget.branding}"`,
-    `data-theme="auto"`
+    `data-theme="${widget.theme}"`
   ].join("\n  ");
 
   const htmlDropdown = `<!-- 1. Place the trigger inside your header or help menu -->
@@ -26,7 +27,7 @@ export function buildSupportSnippets(manifest: FactoryManifest): SupportSnippets
   defer
   src="/widget/support.js"
   data-trigger="dropdown"
-  ${commonAttrs}${accentAttr}
+  ${commonAttrs}${inheritFontsAttr}${accentAttr}
 ></script>`;
 
   const htmlFloating = `<!-- Floating corner pill (respects mobile safe-area insets and virtual keyboards) -->
@@ -35,7 +36,7 @@ export function buildSupportSnippets(manifest: FactoryManifest): SupportSnippets
   src="/widget/support.js"
   data-trigger="floating"
   data-position="${widget.position}"
-  ${commonAttrs}${accentAttr}
+  ${commonAttrs}${inheritFontsAttr}${accentAttr}
 ></script>`;
 
   const nextjsRoute = `// app/api/support/route.ts

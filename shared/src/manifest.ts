@@ -25,6 +25,7 @@ import {
   SUPPORT_TRIAGE_MODES,
   SUPPORT_TRIGGER_MODES,
   SUPPORT_WIDGET_POSITIONS,
+  SUPPORT_WIDGET_THEMES,
   defaultSupportConfig,
   type SupportBrandingMode,
   type SupportConfig,
@@ -33,7 +34,8 @@ import {
   type SupportSinkKind,
   type SupportTriageMode,
   type SupportTriggerMode,
-  type SupportWidgetPosition
+  type SupportWidgetPosition,
+  type SupportWidgetTheme
 } from "./support.js";
 
 export class FactoryConfigError extends Error {
@@ -421,6 +423,8 @@ function parseSupportConfig(v: unknown, path: string): SupportConfig {
       "trigger",
       "position",
       "branding",
+      "theme",
+      "inheritFonts",
       "label",
       "accentColor"
     ]);
@@ -444,6 +448,19 @@ function parseSupportConfig(v: unknown, path: string): SupportConfig {
         throw new FactoryConfigError(`Invalid widget branding "${branding}"`, `${path}.widget.branding`);
       }
       widget.branding = branding;
+    }
+    if (wObj.theme !== undefined) {
+      const theme = assertString(wObj.theme, `${path}.widget.theme`) as SupportWidgetTheme;
+      if (!SUPPORT_WIDGET_THEMES.includes(theme)) {
+        throw new FactoryConfigError(`Invalid widget theme "${theme}"`, `${path}.widget.theme`);
+      }
+      widget.theme = theme;
+    }
+    if (wObj.inheritFonts !== undefined) {
+      if (typeof wObj.inheritFonts !== "boolean") {
+        throw new FactoryConfigError("inheritFonts must be boolean", `${path}.widget.inheritFonts`);
+      }
+      widget.inheritFonts = wObj.inheritFonts;
     }
     if (wObj.label !== undefined) {
       const label = assertString(wObj.label, `${path}.widget.label`).trim();

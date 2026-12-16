@@ -17,6 +17,76 @@
     }
   }
 
+  function parseColor(input) {
+    if (!input || typeof input !== "string") return null;
+    var s = input.trim();
+    var hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+    if (hex) {
+      var h = hex[1];
+      if (h.length === 3) {
+        return {
+          r: parseInt(h[0] + h[0], 16),
+          g: parseInt(h[1] + h[1], 16),
+          b: parseInt(h[2] + h[2], 16),
+          a: 1
+        };
+      }
+      return {
+        r: parseInt(h.slice(0, 2), 16),
+        g: parseInt(h.slice(2, 4), 16),
+        b: parseInt(h.slice(4, 6), 16),
+        a: 1
+      };
+    }
+    var rgb = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(s);
+    if (rgb) {
+      var alpha = 1;
+      if (rgb[4] !== undefined) {
+        alpha = rgb[4].endsWith("%") ? parseFloat(rgb[4]) / 100 : parseFloat(rgb[4]);
+      }
+      return {
+        r: Math.min(255, Math.max(0, Math.round(parseFloat(rgb[1])))),
+        g: Math.min(255, Math.max(0, Math.round(parseFloat(rgb[2])))),
+        b: Math.min(255, Math.max(0, Math.round(parseFloat(rgb[3])))),
+        a: Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1
+      };
+    }
+    return null;
+  }
+
+  function luminance(c) {
+    function ch(v) {
+      var n = v / 255;
+      return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+  }
+
+  function contrastRatio(c1, c2) {
+    var l1 = luminance(c1);
+    var l2 = luminance(c2);
+    var hi = Math.max(l1, l2);
+    var lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
+  function rgbCss(c) {
+    return "rgb(" + c.r + ", " + c.g + ", " + c.b + ")";
+  }
+
+  function rgbaCss(c, alpha) {
+    return "rgba(" + c.r + ", " + c.g + ", " + c.b + ", " + alpha + ")";
+  }
+
+  function mixRgb(c, target, weight) {
+    return {
+      r: Math.round(c.r + (target.r - c.r) * weight),
+      g: Math.round(c.g + (target.g - c.g) * weight),
+      b: Math.round(c.b + (target.b - c.b) * weight),
+      a: 1
+    };
+  }
+
   function detectPlatform() {
     var ua = (global.navigator && global.navigator.userAgent) || "";
     var os = /iPhone|iPad|iPod/i.test(ua)
@@ -70,23 +140,31 @@
 
   var STYLES = [
     ":host{all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483000;",
-    "font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;",
-    "--ia-bg:#fffcf7;--ia-muted:#f4f1ea;--ia-ink:#1c1917;--ia-ink-soft:#5c564e;",
-    "--ia-hairline:#e4ddd2;--ia-accent:#1f4d3a;--ia-accent-ink:#fffcf7;--ia-accent-soft:#e6efe9;",
-    "--ia-danger-bg:#f0d2c8;--ia-danger-ink:#6e281d;--ia-shadow:0 18px 46px rgba(28,25,23,.18),0 2px 8px rgba(28,25,23,.08);",
-    "--ia-radius:12px;color:var(--ia-ink);font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased;}",
+    "--_font:var(--ia-font,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif);",
+    "--_font-heading:var(--ia-font-heading,'Iowan Old Style',Palatino,Georgia,serif);",
+    "--_bg:var(--ia-bg,#fffcf7);--_muted:var(--ia-muted,#f4f1ea);",
+    "--_ink:var(--ia-ink,#1c1917);--_ink-soft:var(--ia-ink-soft,#5c564e);",
+    "--_hairline:var(--ia-hairline,#e4ddd2);--_accent:var(--ia-accent,#1f4d3a);",
+    "--_accent-ink:var(--ia-accent-ink,#fffcf7);--_accent-soft:var(--ia-accent-soft,#e6efe9);",
+    "--_danger-bg:var(--ia-danger-bg,#f0d2c8);--_danger-ink:var(--ia-danger-ink,#6e281d);",
+    "--_shadow:var(--ia-shadow,0 18px 46px rgba(28,25,23,.18),0 2px 8px rgba(28,25,23,.08));",
+    "--_radius:var(--ia-radius,12px);",
+    "font-family:var(--_font);color:var(--_ink);font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased;}",
     ":host([data-resolved-theme='dark']){",
-    "--ia-bg:#1c1b19;--ia-muted:#24221e;--ia-ink:#f3efe6;--ia-ink-soft:#a39b90;",
-    "--ia-hairline:#2e2b26;--ia-accent:#8fbfa4;--ia-accent-ink:#111814;--ia-accent-soft:#1d2b24;",
-    "--ia-danger-bg:#5a3330;--ia-danger-ink:#f7d8d3;--ia-shadow:0 22px 54px rgba(0,0,0,.55),0 2px 10px rgba(0,0,0,.35);}",
+    "--_bg:var(--ia-bg,#1c1b19);--_muted:var(--ia-muted,#24221e);",
+    "--_ink:var(--ia-ink,#f3efe6);--_ink-soft:var(--ia-ink-soft,#a39b90);",
+    "--_hairline:var(--ia-hairline,#2e2b26);--_accent:var(--ia-accent,#8fbfa4);",
+    "--_accent-ink:var(--ia-accent-ink,#111814);--_accent-soft:var(--ia-accent-soft,#1d2b24);",
+    "--_danger-bg:var(--ia-danger-bg,#5a3330);--_danger-ink:var(--ia-danger-ink,#f7d8d3);",
+    "--_shadow:var(--ia-shadow,0 22px 54px rgba(0,0,0,.55),0 2px 10px rgba(0,0,0,.35));}",
     "*,*::before,*::after{box-sizing:border-box;}",
     ".launcher{position:fixed;pointer-events:auto;display:inline-flex;align-items:center;gap:8px;",
-    "min-height:44px;padding:0 16px;border-radius:999px;border:1px solid var(--ia-hairline);",
-    "background:var(--ia-bg);color:var(--ia-ink);font-family:inherit;font-weight:500;font-size:14px;line-height:1;cursor:pointer;",
-    "box-shadow:var(--ia-shadow);transition:transform .16s ease,border-color .16s ease,background-color .16s ease;}",
-    ".launcher:hover{border-color:var(--ia-accent);transform:translateY(-1px);}",
-    ".launcher:focus-visible{outline:2px solid var(--ia-accent);outline-offset:2px;}",
-    ".launcher-dot{width:8px;height:8px;border-radius:50%;background:var(--ia-accent);flex:none;}",
+    "min-height:44px;padding:0 16px;border-radius:999px;border:1px solid var(--_hairline);",
+    "background:var(--_bg);color:var(--_ink);font-family:inherit;font-weight:500;font-size:14px;line-height:1;cursor:pointer;",
+    "box-shadow:var(--_shadow);transition:transform .16s ease,border-color .16s ease,background-color .16s ease;}",
+    ".launcher:hover{border-color:var(--_accent);transform:translateY(-1px);}",
+    ".launcher:focus-visible{outline:2px solid var(--_accent);outline-offset:2px;}",
+    ".launcher-dot{width:8px;height:8px;border-radius:50%;background:var(--_accent);flex:none;}",
     ".launcher[data-pos='bottom-right']{right:max(16px,env(safe-area-inset-right));bottom:calc(max(16px,env(safe-area-inset-bottom)) + var(--ia-bottom-offset,0px));}",
     ".launcher[data-pos='bottom-left']{left:max(16px,env(safe-area-inset-left));bottom:calc(max(16px,env(safe-area-inset-bottom)) + var(--ia-bottom-offset,0px));}",
     ".launcher[data-pos='top-right']{right:max(16px,env(safe-area-inset-right));top:max(16px,env(safe-area-inset-top));}",
@@ -94,8 +172,8 @@
     ".backdrop.open{opacity:1;}",
     ".backdrop.transparent{background:transparent;}",
     ".panel{position:fixed;pointer-events:auto;width:380px;max-width:calc(100vw - 24px);max-height:min(620px,calc(100dvh - 32px));",
-    "display:flex;flex-direction:column;background:var(--ia-bg);color:var(--ia-ink);",
-    "border:1px solid var(--ia-hairline);border-radius:var(--ia-radius);box-shadow:var(--ia-shadow);",
+    "display:flex;flex-direction:column;background:var(--_bg);color:var(--_ink);",
+    "border:1px solid var(--_hairline);border-radius:var(--_radius);box-shadow:var(--_shadow);",
     "overflow:hidden;opacity:0;transform:translateY(6px) scale(.985);transition:opacity .16s ease,transform .16s ease;}",
     ".panel.open{opacity:1;transform:translateY(0) scale(1);}",
     ".panel.mobile{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:100%!important;max-width:100%!important;",
@@ -103,46 +181,51 @@
     "max-height:calc(var(--ia-vvh,100dvh) - 16px);padding-bottom:env(safe-area-inset-bottom);transform:translateY(16px);}",
     ".panel.mobile.open{transform:translateY(0);}",
     "@media(prefers-reduced-motion:reduce){.launcher,.backdrop,.panel{transition:none!important;}}",
-    ".grabber{display:none;width:36px;height:4px;border-radius:99px;background:var(--ia-hairline);margin:8px auto 0;}",
+    ".grabber{display:none;width:36px;height:4px;border-radius:99px;background:var(--_hairline);margin:8px auto 0;}",
     ".panel.mobile .grabber{display:block;}",
-    ".head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px 10px;border-bottom:1px solid var(--ia-hairline);}",
-    ".title{margin:0;font-family:'Iowan Old Style',Palatino,Georgia,serif;font-size:17px;font-weight:600;line-height:1.25;color:var(--ia-ink);}",
-    ".sub{margin:3px 0 0;font-size:12px;color:var(--ia-ink-soft);}",
-    ".close{appearance:none;border:1px solid transparent;background:transparent;color:var(--ia-ink-soft);",
+    ".head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px 10px;border-bottom:1px solid var(--_hairline);}",
+    ".title{margin:0;font-family:var(--_font-heading);font-size:17px;font-weight:600;line-height:1.25;color:var(--_ink);}",
+    ".sub{margin:3px 0 0;font-size:12px;color:var(--_ink-soft);}",
+    ".close{appearance:none;border:1px solid transparent;background:transparent;color:var(--_ink-soft);",
     "min-width:36px;min-height:36px;border-radius:8px;cursor:pointer;font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center;}",
-    ".close:hover{background:var(--ia-muted);color:var(--ia-ink);}",
-    ".close:focus-visible{outline:2px solid var(--ia-accent);outline-offset:1px;}",
+    ".close:hover{background:var(--_muted);color:var(--_ink);}",
+    ".close:focus-visible{outline:2px solid var(--_accent);outline-offset:1px;}",
     ".body{padding:14px 16px;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:12px;}",
     ".kinds{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}",
-    ".kind-btn{min-height:38px;border:1px solid var(--ia-hairline);background:var(--ia-muted);color:var(--ia-ink-soft);",
+    ".kind-btn{min-height:38px;border:1px solid var(--_hairline);background:var(--_muted);color:var(--_ink-soft);",
     "border-radius:8px;font-family:inherit;font-weight:500;font-size:13px;line-height:1;cursor:pointer;padding:6px 8px;}",
-    ".kind-btn[aria-pressed='true']{background:var(--ia-accent-soft);border-color:var(--ia-accent);color:var(--ia-accent);}",
-    ".kind-btn:focus-visible{outline:2px solid var(--ia-accent);outline-offset:1px;}",
-    ".field{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:500;color:var(--ia-ink-soft);}",
-    ".input,.textarea{width:100%;border:1px solid var(--ia-hairline);background:var(--ia-bg);color:var(--ia-ink);",
+    ".kind-btn[aria-pressed='true']{background:var(--_accent-soft);border-color:var(--_accent);color:var(--_accent);}",
+    ".kind-btn:focus-visible{outline:2px solid var(--_accent);outline-offset:1px;}",
+    ".field{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:500;color:var(--_ink-soft);}",
+    ".input,.textarea{width:100%;border:1px solid var(--_hairline);background:var(--_bg);color:var(--_ink);",
     "border-radius:8px;padding:9px 11px;font-family:inherit;font-weight:400;font-size:16px;line-height:1.4;}",
     "@media(min-width:640px){.input,.textarea{font-size:14px;padding:8px 10px;}}",
     ".textarea{resize:vertical;min-height:84px;}",
-    ".input:focus-visible,.textarea:focus-visible{outline:2px solid var(--ia-accent);outline-offset:1px;border-color:var(--ia-accent);}",
-    ".details-toggle{align-self:flex-start;appearance:none;border:0;background:transparent;color:var(--ia-accent);",
+    ".input:focus-visible,.textarea:focus-visible{outline:2px solid var(--_accent);outline-offset:1px;border-color:var(--_accent);}",
+    ".details-toggle{align-self:flex-start;appearance:none;border:0;background:transparent;color:var(--_accent);",
     "font-family:inherit;font-weight:500;font-size:12px;line-height:1.2;padding:2px 0;cursor:pointer;text-decoration:underline;text-underline-offset:2px;}",
     ".hp{position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;}",
-    ".warn{margin:0;font-size:11.5px;color:var(--ia-ink-soft);}",
-    ".error{padding:9px 11px;border-radius:8px;background:var(--ia-danger-bg);color:var(--ia-danger-ink);font-size:12.5px;}",
-    ".submit{min-height:44px;width:100%;border:1px solid var(--ia-accent);background:var(--ia-accent);color:var(--ia-accent-ink);",
+    ".warn{margin:0;font-size:11.5px;color:var(--_ink-soft);}",
+    ".error{padding:9px 11px;border-radius:8px;background:var(--_danger-bg);color:var(--_danger-ink);font-size:12.5px;}",
+    ".submit{min-height:44px;width:100%;border:1px solid var(--_accent);background:var(--_accent);color:var(--_accent-ink);",
     "border-radius:8px;font-family:inherit;font-weight:500;font-size:14px;line-height:1;cursor:pointer;padding:10px 14px;}",
     ".submit:disabled{opacity:.55;cursor:not-allowed;}",
-    ".submit:focus-visible{outline:2px solid var(--ia-accent);outline-offset:2px;}",
+    ".submit:focus-visible{outline:2px solid var(--_accent);outline-offset:2px;}",
     ".done-box{display:flex;flex-direction:column;gap:10px;padding:6px 0;}",
-    ".done-badge{display:inline-flex;align-self:flex-start;padding:3px 9px;border-radius:999px;background:var(--ia-accent-soft);color:var(--ia-accent);font-size:12px;font-weight:600;}",
+    ".done-badge{display:inline-flex;align-self:flex-start;padding:3px 9px;border-radius:999px;background:var(--_accent-soft);color:var(--_accent);font-size:12px;font-weight:600;}",
     ".done-actions{display:flex;gap:8px;}",
-    ".secondary{min-height:40px;flex:1;border:1px solid var(--ia-hairline);background:var(--ia-muted);color:var(--ia-ink);border-radius:8px;font-family:inherit;font-weight:500;font-size:13px;line-height:1;cursor:pointer;}",
-    ".foot{padding:8px 16px 10px;border-top:1px solid var(--ia-hairline);display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--ia-ink-soft);background:var(--ia-muted);}",
-    ".brand{color:var(--ia-ink-soft);text-decoration:none;font-weight:500;letter-spacing:.01em;}",
-    ".brand strong{color:var(--ia-ink);font-weight:600;}",
+    ".secondary{min-height:40px;flex:1;border:1px solid var(--_hairline);background:var(--_muted);color:var(--_ink);border-radius:8px;font-family:inherit;font-weight:500;font-size:13px;line-height:1;cursor:pointer;}",
+    ".foot{padding:8px 16px 10px;border-top:1px solid var(--_hairline);display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--_ink-soft);background:var(--_muted);}",
+    ".brand{color:var(--_ink-soft);text-decoration:none;font-weight:500;letter-spacing:.01em;}",
+    ".brand strong{color:var(--_ink);font-weight:600;}",
     ".ctx-pill{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;}",
     ".hidden{display:none!important;}"
   ].join("");
+
+  var HOST_MANAGED_VARS = [
+    "--ia-bg", "--ia-muted", "--ia-ink", "--ia-ink-soft", "--ia-hairline",
+    "--ia-accent", "--ia-accent-ink", "--ia-accent-soft", "--ia-font", "--ia-font-heading", "--ia-radius"
+  ];
 
   class InfiniteArmsSupportElement extends HTMLElement {
     constructor() {
@@ -162,13 +245,16 @@
     }
 
     static get observedAttributes() {
-      return ["endpoint", "product", "trigger", "position", "branding", "label", "theme", "accent", "bottom-offset", "app-version", "target"];
+      return [
+        "endpoint", "product", "trigger", "position", "branding", "label",
+        "theme", "inherit-fonts", "font", "font-heading", "accent", "radius",
+        "bottom-offset", "app-version", "target"
+      ];
     }
 
     connectedCallback() {
       this._render();
-      this._applyTheme();
-      this._applyAccent();
+      this._applyStyling();
       if (global.document) {
         global.document.addEventListener("click", this._onDocClick);
       }
@@ -191,8 +277,7 @@
 
     attributeChangedCallback() {
       if (!this._shadow.firstChild) return;
-      this._applyTheme();
-      this._applyAccent();
+      this._applyStyling();
       this._syncLauncher();
     }
 
@@ -200,10 +285,37 @@
       this._reporter = reporter || null;
     }
 
+    setTheme(opts) {
+      if (!opts || typeof opts !== "object") return;
+      if (opts.theme) this.setAttribute("theme", String(opts.theme));
+      if (opts.inheritFonts !== undefined) this.setAttribute("inherit-fonts", opts.inheritFonts ? "true" : "false");
+      if (opts.accent !== undefined) {
+        if (opts.accent) this.setAttribute("accent", String(opts.accent));
+        else this.removeAttribute("accent");
+      }
+      if (opts.font !== undefined) {
+        if (opts.font) this.setAttribute("font", String(opts.font));
+        else this.removeAttribute("font");
+      }
+      if (opts.fontHeading !== undefined) {
+        if (opts.fontHeading) this.setAttribute("font-heading", String(opts.fontHeading));
+        else this.removeAttribute("font-heading");
+      }
+      if (opts.radius !== undefined) {
+        if (opts.radius) this.setAttribute("radius", String(opts.radius));
+        else this.removeAttribute("radius");
+      }
+      if (opts.bg) this.style.setProperty("--ia-bg", String(opts.bg));
+      if (opts.ink) this.style.setProperty("--ia-ink", String(opts.ink));
+      this._applyStyling();
+    }
+
     open(anchorEl) {
       this._anchor = anchorEl || null;
       this._lastFocus = (global.document && global.document.activeElement) || null;
       this._open = true;
+      // Re-sample host theme on open so SPA dark-mode toggles are reflected immediately.
+      if (this._cfg("theme", "auto") === "host") this._applyStyling();
       this._showDone(null);
       this._loadDraft();
       this._els.backdrop.classList.remove("hidden");
@@ -239,25 +351,124 @@
       return this.getAttribute(name) || fallback;
     }
 
-    _applyTheme() {
-      var mode = this._cfg("theme", "auto");
-      var resolved = mode;
-      if (mode === "auto") {
-        var dark = false;
-        try {
-          dark = Boolean(global.matchMedia && global.matchMedia("(prefers-color-scheme: dark)").matches);
-        } catch (_) {
-          dark = false;
-        }
-        resolved = dark ? "dark" : "light";
-      }
-      this.setAttribute("data-resolved-theme", resolved === "dark" ? "dark" : "light");
+    _clearManagedVars() {
+      var style = this.style;
+      HOST_MANAGED_VARS.forEach(function (v) { style.removeProperty(v); });
     }
 
-    _applyAccent() {
+    _applyAccentColor(colorStr, isDark) {
+      var parsed = parseColor(colorStr);
+      if (!parsed || parsed.a < 0.5) return;
+      var lum = luminance(parsed);
+      var ink = lum > 0.42 ? "#111814" : "#fffcf7";
+      this.style.setProperty("--ia-accent", rgbCss(parsed));
+      this.style.setProperty("--ia-accent-ink", ink);
+      this.style.setProperty("--ia-accent-soft", rgbaCss(parsed, isDark ? 0.22 : 0.13));
+    }
+
+    _applyStyling() {
+      this._clearManagedVars();
+
+      var mode = this._cfg("theme", "auto");
+      var inheritFonts = this.getAttribute("inherit-fonts") === "true" || mode === "host";
+      var isDark = false;
+      var doc = global.document;
+      var bodyStyle = doc && doc.body && global.getComputedStyle ? global.getComputedStyle(doc.body) : null;
+      var rootStyle = doc && doc.documentElement && global.getComputedStyle ? global.getComputedStyle(doc.documentElement) : null;
+
+      if (mode === "dark") {
+        isDark = true;
+      } else if (mode === "light") {
+        isDark = false;
+      } else if (mode === "host" && bodyStyle) {
+        // Sample host background (falling back to html if body is transparent)
+        var bg = parseColor(bodyStyle.backgroundColor);
+        if (!bg || bg.a < 0.5) {
+          bg = rootStyle ? parseColor(rootStyle.backgroundColor) : null;
+        }
+        if (bg && bg.a >= 0.5) {
+          isDark = luminance(bg) < 0.35;
+          var mixTarget = isDark ? { r: 255, g: 255, b: 255 } : { r: 0, g: 0, b: 0 };
+          var muted = mixRgb(bg, mixTarget, isDark ? 0.06 : 0.04);
+          var hairline = mixRgb(bg, mixTarget, isDark ? 0.14 : 0.12);
+          this.style.setProperty("--ia-bg", rgbCss(bg));
+          this.style.setProperty("--ia-muted", rgbCss(muted));
+          this.style.setProperty("--ia-hairline", rgbCss(hairline));
+
+          // Only inherit host text color when WCAG AA contrast (>= 4.5) holds.
+          var ink = parseColor(bodyStyle.color);
+          if (ink && ink.a >= 0.7 && contrastRatio(bg, ink) >= 4.5) {
+            var soft = mixRgb(ink, bg, 0.34);
+            this.style.setProperty("--ia-ink", rgbCss(ink));
+            this.style.setProperty("--ia-ink-soft", rgbCss(soft));
+          }
+        } else {
+          try {
+            isDark = Boolean(global.matchMedia && global.matchMedia("(prefers-color-scheme: dark)").matches);
+          } catch (_) {
+            isDark = false;
+          }
+        }
+
+        // Adopt host border radius from an existing button/input if reasonable.
+        var sampleEl = doc.querySelector("button:not([data-ia-ignore]), input, a[role='button']");
+        if (sampleEl && global.getComputedStyle) {
+          var rad = parseFloat(global.getComputedStyle(sampleEl).borderRadius);
+          if (Number.isFinite(rad) && rad >= 2 && rad <= 20) {
+            this.style.setProperty("--ia-radius", Math.round(Math.min(18, Math.max(6, rad + 2))) + "px");
+          }
+        }
+
+        // Sample host primary/accent CSS variable if no explicit accent attribute is set.
+        if (!this.getAttribute("accent") && rootStyle) {
+          var hostAccent =
+            rootStyle.getPropertyValue("--primary").trim() ||
+            rootStyle.getPropertyValue("--brand").trim() ||
+            rootStyle.getPropertyValue("--accent").trim();
+          var parsedHostAccent = parseColor(hostAccent);
+          if (parsedHostAccent) {
+            this._applyAccentColor(rgbCss(parsedHostAccent), isDark);
+          }
+        }
+      } else {
+        try {
+          isDark = Boolean(global.matchMedia && global.matchMedia("(prefers-color-scheme: dark)").matches);
+        } catch (_) {
+          isDark = false;
+        }
+      }
+
+      this.setAttribute("data-resolved-theme", isDark ? "dark" : "light");
+
+      // Inherit host typography when requested or in host theme mode.
+      if (inheritFonts && bodyStyle && bodyStyle.fontFamily) {
+        this.style.setProperty("--ia-font", bodyStyle.fontFamily);
+        var headingEl = doc && doc.querySelector("h1, h2, h3");
+        var headingFont = headingEl && global.getComputedStyle
+          ? global.getComputedStyle(headingEl).fontFamily
+          : bodyStyle.fontFamily;
+        this.style.setProperty("--ia-font-heading", headingFont || bodyStyle.fontFamily);
+      }
+
+      // Explicit attributes always win over auto-sampled values.
+      var explicitFont = this.getAttribute("font");
+      if (explicitFont && explicitFont.trim()) {
+        this.style.setProperty("--ia-font", explicitFont.trim());
+        if (!this.getAttribute("font-heading")) {
+          this.style.setProperty("--ia-font-heading", explicitFont.trim());
+        }
+      }
+      var explicitHeading = this.getAttribute("font-heading");
+      if (explicitHeading && explicitHeading.trim()) {
+        this.style.setProperty("--ia-font-heading", explicitHeading.trim());
+      }
       var accent = this.getAttribute("accent");
-      if (accent && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(accent.trim())) {
-        this.style.setProperty("--ia-accent", accent.trim());
+      if (accent) {
+        this._applyAccentColor(accent, isDark);
+      }
+      var radius = this.getAttribute("radius");
+      if (radius && /^\d+(?:px|rem)?$/i.test(radius.trim())) {
+        this.style.setProperty("--ia-radius", /^\d+$/.test(radius.trim()) ? radius.trim() + "px" : radius.trim());
       }
       var bottomOffset = this.getAttribute("bottom-offset");
       if (bottomOffset) {
@@ -614,7 +825,11 @@
       "data-branding": "branding",
       "data-label": "label",
       "data-theme": "theme",
+      "data-inherit-fonts": "inherit-fonts",
+      "data-font": "font",
+      "data-font-heading": "font-heading",
       "data-accent": "accent",
+      "data-radius": "radius",
       "data-bottom-offset": "bottom-offset",
       "data-app-version": "app-version",
       "data-target": "target"
@@ -641,6 +856,10 @@
     setReporter: function (reporter) {
       var el = instance || (global.document && global.document.querySelector(TAG_NAME));
       if (el) el.setReporter(reporter);
+    },
+    setTheme: function (opts) {
+      var el = instance || (global.document && global.document.querySelector(TAG_NAME));
+      if (el) el.setTheme(opts);
     }
   };
 })(typeof window !== "undefined" ? window : globalThis);

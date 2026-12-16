@@ -86,6 +86,8 @@ describe("support manifest & sanitization", () => {
           trigger: "dropdown",
           position: "top-right",
           branding: "off",
+          theme: "host",
+          inheritFonts: true,
           label: "Help",
           accentColor: "#1f4d3a"
         }
@@ -94,6 +96,12 @@ describe("support manifest & sanitization", () => {
     expect(custom.support.sink).toBe("builtin");
     expect(custom.support.triage.mode).toBe("auto-plan-quick-wins");
     expect(custom.support.widget.trigger).toBe("dropdown");
+    expect(custom.support.widget.theme).toBe("host");
+    expect(custom.support.widget.inheritFonts).toBe(true);
+
+    expect(() =>
+      parseManifest({ ...baseManifest, support: { ...baseManifest.support, widget: { ...baseManifest.support.widget, theme: "neon" } } })
+    ).toThrow(/Invalid widget theme/);
 
     expect(() =>
       parseManifest({ ...baseManifest, support: { ...baseManifest.support, widget: { ...baseManifest.support.widget, accentColor: "red" } } })
