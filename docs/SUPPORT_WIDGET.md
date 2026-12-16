@@ -14,7 +14,10 @@ Load `/widget/support.js` (or copy `web/public/widget/support.js` into your prod
 
 - **Header / menu dropdown (`data-trigger="dropdown"`):** Binds to any `[data-ia-support]` button in your app navigation so the form drops down cleanly from the trigger on desktop/tablet and switches to a bottom sheet on mobile (`< 640px`).
 - **Floating pill (`data-trigger="floating"`):** Renders a corner pill (`bottom-right`, `bottom-left`, or `top-right`) that respects `env(safe-area-inset-*)` and accepts `data-bottom-offset` to clear mobile tab bars.
-- **CSS isolation:** Runs inside an open Shadow DOM root (`all: initial`) with automatic light/dark mode (`data-theme="auto"`) and optional brand tint (`data-accent="#1f4d3a"`).
+- **CSS isolation & host theming:** Runs inside an open Shadow DOM root (`all: initial`) so host resets cannot break layout. Supports four theme modes:
+  - `data-theme="host"` — automatically adopts the host app's `font-family` (body and headings), surface background, border radius, `--primary`/`--accent` variable, and text color (with a built-in WCAG AA luminance contrast guard so text and buttons stay legible).
+  - `data-theme="auto"` / `"light"` / `"dark"` — uses Infinite Arms' editorial palette, optionally paired with `data-inherit-fonts="true"`, `data-font="..."`, or `data-accent="#..."`.
+  - **CSS custom properties:** Override any token directly from your app stylesheet (`--ia-font`, `--ia-font-heading`, `--ia-bg`, `--ia-muted`, `--ia-ink`, `--ia-ink-soft`, `--ia-hairline`, `--ia-accent`, `--ia-accent-ink`, `--ia-accent-soft`, `--ia-radius`) or at runtime via `window.InfiniteArmsSupport.setTheme({ theme, accent, font })`.
 - **Mobile ergonomics:** Uses `visualViewport` height tracking so virtual keyboards do not cover the Submit button, `16px` input font sizing to prevent iOS Safari zoom, `44px+` touch targets, and `sessionStorage` draft persistence.
 - **Privacy-safe context:** Automatically attaches the sanitized pathname (query strings and fragments stripped so auth or reset tokens never leak), viewport dimensions, pointer type, and platform family.
 - **Subtle branding:** Shows a quiet `Powered by Infinite Arms` footer inside the opened panel (`data-branding="subtle"` by default, or `"off"`).

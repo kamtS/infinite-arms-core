@@ -8,6 +8,7 @@ export type SupportTicketKind = "bug" | "feature" | "question";
 export type SupportTriggerMode = "dropdown" | "floating";
 export type SupportWidgetPosition = "bottom-right" | "bottom-left" | "top-right";
 export type SupportBrandingMode = "subtle" | "off";
+export type SupportWidgetTheme = "auto" | "light" | "dark" | "host";
 export type SupportTriageStatus = "untriaged" | "triaged" | "grouped" | "spam" | "needs_info";
 
 export const SUPPORT_SINK_KINDS: readonly SupportSinkKind[] = ["github-issues", "builtin"] as const;
@@ -27,6 +28,7 @@ export const SUPPORT_WIDGET_POSITIONS: readonly SupportWidgetPosition[] = [
   "top-right"
 ] as const;
 export const SUPPORT_BRANDING_MODES: readonly SupportBrandingMode[] = ["subtle", "off"] as const;
+export const SUPPORT_WIDGET_THEMES: readonly SupportWidgetTheme[] = ["auto", "light", "dark", "host"] as const;
 
 export interface SupportTriageConfig {
   mode: SupportTriageMode;
@@ -41,6 +43,8 @@ export interface SupportWidgetConfig {
   trigger: SupportTriggerMode;
   position: SupportWidgetPosition;
   branding: SupportBrandingMode;
+  theme: SupportWidgetTheme;
+  inheritFonts: boolean;
   label: string;
   accentColor: string | null;
 }
@@ -110,6 +114,8 @@ export function defaultSupportConfig(): SupportConfig {
       trigger: "floating",
       position: "bottom-right",
       branding: "subtle",
+      theme: "auto",
+      inheritFonts: false,
       label: "Support",
       accentColor: null
     }

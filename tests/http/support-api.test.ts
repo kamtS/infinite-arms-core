@@ -111,16 +111,25 @@ describe("support HTTP API & widget asset", () => {
     const nextSupport = {
       ...manifest.support,
       triage: { ...manifest.support.triage, mode: "auto-plan-quick-wins" as const, maxAutoPlansPerHour: 4 },
-      widget: { ...manifest.support.widget, trigger: "dropdown" as const, label: "Need help?", accentColor: "#2563eb" }
+      widget: {
+        ...manifest.support.widget,
+        trigger: "dropdown" as const,
+        theme: "host" as const,
+        inheritFonts: true,
+        label: "Need help?",
+        accentColor: "#2563eb"
+      }
     };
     const patch = await client.patch("/api/products/acme/support").send({ support: nextSupport });
     expect(patch.status).toBe(200);
     expect(patch.body.manifest.support.triage.mode).toBe("auto-plan-quick-wins");
     expect(patch.body.manifest.support.widget.label).toBe("Need help?");
+    expect(patch.body.manifest.support.widget.theme).toBe("host");
 
     const snippets = await client.get("/api/products/acme/support/snippets");
     expect(snippets.status).toBe(200);
     expect(snippets.body.snippets.htmlDropdown).toContain("Need help?");
+    expect(snippets.body.snippets.htmlDropdown).toContain('data-theme="host"');
     expect(snippets.body.snippets.htmlDropdown).toContain('data-accent="#2563eb"');
     expect(snippets.body.snippets.nextjsRoute).toContain('"example/acme"');
     expect(snippets.body.snippets.cloudflareWorker).toContain("example/acme");

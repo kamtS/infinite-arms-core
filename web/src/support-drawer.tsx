@@ -8,7 +8,8 @@ import {
   SUPPORT_TICKET_KINDS,
   SUPPORT_TRIAGE_MODES,
   SUPPORT_TRIGGER_MODES,
-  SUPPORT_WIDGET_POSITIONS
+  SUPPORT_WIDGET_POSITIONS,
+  SUPPORT_WIDGET_THEMES
 } from "@infinite-arms/shared";
 import type {
   Card,
@@ -21,7 +22,8 @@ import type {
   SupportTicketKind,
   SupportTriageMode,
   SupportTriggerMode,
-  SupportWidgetPosition
+  SupportWidgetPosition,
+  SupportWidgetTheme
 } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { Banner, Dialog } from "./dialog";
@@ -33,6 +35,13 @@ const TRIAGE_MODE_LABELS: Record<SupportTriageMode, string> = {
   "group-and-score": "Group & score (default)",
   "auto-plan-quick-wins": "Auto-plan quick wins",
   "auto-plan-all": "Auto-plan all valid tickets"
+};
+
+const WIDGET_THEME_LABELS: Record<SupportWidgetTheme, string> = {
+  auto: "Editorial (auto light/dark)",
+  host: "Match host app (fonts & colors)",
+  light: "Editorial light",
+  dark: "Editorial dark"
 };
 
 const SNIPPET_TABS: Array<{ id: SnippetTab; label: string }> = [
@@ -332,6 +341,43 @@ export function SupportDrawer({
                   </option>
                 ))}
               </select>
+            </label>
+          </div>
+
+          <div className="split">
+            <label className="field">
+              Widget theme
+              <select
+                value={draft.widget.theme}
+                onChange={(e) => {
+                  const theme = e.target.value as SupportWidgetTheme;
+                  setDraft({
+                    ...draft,
+                    widget: {
+                      ...draft.widget,
+                      theme,
+                      inheritFonts: theme === "host" ? true : draft.widget.inheritFonts
+                    }
+                  });
+                }}
+              >
+                {SUPPORT_WIDGET_THEMES.map((item) => (
+                  <option key={item} value={item}>
+                    {WIDGET_THEME_LABELS[item]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="check" style={{ alignSelf: "end", paddingBottom: "8px" }}>
+              <input
+                type="checkbox"
+                checked={draft.widget.theme === "host" || draft.widget.inheritFonts}
+                disabled={draft.widget.theme === "host"}
+                onChange={(e) =>
+                  setDraft({ ...draft, widget: { ...draft.widget, inheritFonts: e.target.checked } })
+                }
+              />
+              Inherit host fonts
             </label>
           </div>
 
