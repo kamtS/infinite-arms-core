@@ -35,3 +35,35 @@ export function planTooLargeMessage(maxPlanSize?: MaxPlanSize): string {
   }
   return "This Plan Card is Size L. Split the work into smaller Size S or M cards (see the suggested split) before approving.";
 }
+
+export interface SuggestedChildCard {
+  title: string;
+  size: "S" | "M";
+  paths: string[];
+  check: string;
+}
+
+/**
+ * Read the "Suggested split" section. One child per bullet:
+ * `- <title> | Size: S|M | Paths: a/**, b/** | Check: <acceptance check>`
+ */
+export function parseSuggestedSplit(markdown: string): SuggestedChildCard[] {
+  const lines = markdown.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^##\s+Suggested split\b/i.test(line));
+  if (start === -1) return [];
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^\s*(?:#{1,6}\s|---)/.test(line));
+  const children: SuggestedChildCard[] = [];
+  for (const line of end === -1 ? rest : rest.slice(0, end)) {
+    const bullet = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
+    if (!bullet) continue;
+    const [title = "", ...fields] = (bullet[1] ?? "").split("|").map((part) => part.trim());
+    const field = (name: string) =>
+      fields.find((f) => f.toLowerCase().startsWith(`${name}:`))?.slice(name.length + 1).trim() ?? "";
+    const size = field("size").toUpperCase();
+    if (!title || (size !== "S" && size !== "M")) continue;
+    const paths = field("paths").split(",").map((p) => p.trim().replace(/^`|`$/g, "")).filter(Boolean);
+    children.push({ title, size, paths, check: field("check") });
+  }
+  return children;
+}
