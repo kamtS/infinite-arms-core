@@ -7,6 +7,7 @@ import { sanitizeOutput } from "../providers/cli.js";
 import { createArtifacts, planDigest } from "./artifacts.js";
 import { createDelivery } from "./delivery.js";
 import { createPhases } from "./phases.js";
+import { planBlocksWork, planScopeBlockReason } from "./plan-scope.js";
 import { checkPrLimit, checkRoutes, needsSignoff, openRemotePrs, resolveCheckout } from "./preflight.js";
 import { reserveRun } from "./reservation.js";
 import { checkCancelled, Halt, type RunState } from "./state.js";
@@ -215,6 +216,9 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
         artifacts.writeArtifact(state, "plan", state.plan);
       } else {
         await planPhase(state);
+      }
+      if (state.plan && planBlocksWork(state.plan, state.manifest.rules)) {
+        throw new Halt("blocked", planScopeBlockReason(state.manifest.rules));
       }
       if (needsSignoff(state)) {
         finish(state, "planned");
