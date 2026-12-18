@@ -1,6 +1,7 @@
 import { COLUMN_IDS, type Card, type FactoryManifest } from "@infinite-arms/shared";
 import { checkExternalApproval, type BoardAction } from "./approval.js";
 import type { FactoryStore } from "../contracts.js";
+import type { PendingPlanLoader } from "../orchestrator/plan-scope.js";
 import {
   boardPath, externalCardId, planComment,
   readJson, remoteRequest, resolveColumn, resultComment, trackExternalCards,
@@ -16,7 +17,9 @@ interface TrelloAction {
   data?: { text?: string; listAfter?: { id?: string }; old?: { name?: string; desc?: string } };
 }
 
-export function createTrelloBoardAdapter(store: FactoryStore, options: RemoteBoardOptions = {}): ExternalBoardAdapter {
+export function createTrelloBoardAdapter(
+  store: FactoryStore, options: RemoteBoardOptions & { pendingPlan?: PendingPlanLoader } = {}
+): ExternalBoardAdapter {
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
   const cards = trackExternalCards(store, "trello");
@@ -85,7 +88,7 @@ export function createTrelloBoardAdapter(store: FactoryStore, options: RemoteBoa
             return [{ kind: "move", destination: data?.listAfter?.id, identities }];
           });
         }
-      });
+      }, options.pendingPlan);
     },
     async moveCard(manifest, card, column) {
       const id = externalCardId(card, "trello");

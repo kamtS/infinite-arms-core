@@ -214,6 +214,25 @@ setTimeout(() => {
       .expect(({ body }) => expect(body.card.planApproval).toBe("pending"));
   });
 
+  it("refuses plan approval when Size is L", async () => {
+    const largePlan = "## Plain-English Summary\n\nToo big.\n\nSize: L\n";
+    const orch: Orchestrator = {
+      ...fakeOrchestrator(),
+      isPlanCurrent: () => true,
+      pendingPlanForCard: () => largePlan,
+      readArtifact: (_id, name) => (name === "plan" ? largePlan : null)
+    };
+    client = request(makeApp({ orchestrator: orch }));
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "large-plan").send(createBody).expect(201);
+    const id = created.body.card.id;
+    await client.post(`/api/cards/${id}/runs`).send({ mode: "plan" }).expect(201);
+    store.updateCard(id, { planApproval: "pending", planRunId: "run" });
+    store.updateRun("run", { status: "planned" });
+    await client.patch(`/api/cards/${id}`).send({ planApproval: "approved", planRunId: "run" }).expect(409).expect(({ body }) => {
+      expect(body.code).toBe("plan_too_large");
+    });
+  });
+
   it("guards the exact plan reviewed and validates scope inside the approval write", async () => {
     const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "scoped").send(createBody).expect(201);
     const path = `/api/cards/${created.body.card.id}`;

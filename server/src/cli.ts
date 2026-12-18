@@ -279,6 +279,8 @@ async function daemonCmd(ctx: Ctx, flags: Flags): Promise<number> {
   const { dryRun, publishPr } = deliveryOptions(flags);
   const deps = {
     manifests, store: ctx.store, github: ctx.github, orchestrator: ctx.orchestrator,
+    pendingPlan: (card: import("@infinite-arms/shared").Card) =>
+      ctx.orchestrator.pendingPlanForCard?.(card) ?? null,
     dryRun, publishPr, log: (message: string) => console.log(`${dim(new Date().toISOString())} ${message}`)
   };
   const names = manifests.map((m) => `${m.product.slug} (${m.board.adapter})`).join(", ");

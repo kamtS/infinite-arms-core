@@ -2,9 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router } from "express";
 import {
   CARD_KINDS, COLUMN_IDS, PRIORITIES, planInputsChanged,
-  type Card, type RouteConfig, type UpdateCardRequest
+  type Card, type FactoryManifest, type RouteConfig, type UpdateCardRequest
 } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry } from "../contracts.js";
+import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
 import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
 import { bodyFields, invalidBody, oneOf, strings, text, validateRoute } from "./validation.js";
 
@@ -24,7 +25,9 @@ export function cardRoutes(
     return run?.cardId === current.id && run.status === "planned" && orchestrator.getRunArtifacts(run.id).plan;
   }
 
-  function parsePatch(current: Card, body: Record<string, unknown>, route?: RouteConfig): UpdateCardRequest {
+  function parsePatch(
+    current: Card, body: Record<string, unknown>, manifest: FactoryManifest, route?: RouteConfig
+  ): UpdateCardRequest {
     const patch: UpdateCardRequest = {};
     if (body.column !== undefined) patch.column = oneOf(body.column, COLUMN_IDS, "column");
     if (body.priority !== undefined) patch.priority = oneOf(body.priority, PRIORITIES, "priority");
@@ -52,6 +55,12 @@ export function cardRoutes(
     }
     if (patch.planApproval === "approved" && (planInputsChanged(current, patch) || !hasPlan(current))) {
       throw new FactoryHttpError(409, "plan_required", "Generate a Plan Card before approving this card.");
+    }
+    if (patch.planApproval === "approved" && manifest.rules.requirePlanApproval) {
+      const plan = orchestrator.pendingPlanForCard?.(current) ?? null;
+      if (plan && planBlocksWork(plan, manifest.rules)) {
+        throw new FactoryHttpError(409, "plan_too_large", planScopeBlockReason(manifest.rules));
+      }
     }
     return patch;
   }
@@ -123,7 +132,7 @@ export function cardRoutes(
     const { current, manifest, next } = store.transaction(() => {
       const current = card(req.params.cardId);
       const { manifest } = product(current.productSlug);
-      const patch = parsePatch(current, body, route);
+      const patch = parsePatch(current, body, manifest, route);
       const next = store.updateCard(current.id, patch) ?? notFound("Card");
       const activity = { productSlug: next.productSlug, cardId: next.id, cardTitle: next.title };
       if (next.column !== current.column) {

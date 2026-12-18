@@ -314,6 +314,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
   return {
     startRun, cancelRun, cancelAllActiveRuns, drainActiveRuns, subscribe, waitForRun, runsDir,
     getRunArtifacts: artifacts.getRunArtifacts, readArtifact: artifacts.readArtifact,
-    isPlanCurrent: card => artifacts.currentPlan(card) !== null
+    isPlanCurrent: card => artifacts.currentPlan(card) !== null,
+    pendingPlanForCard: card => artifacts.currentPlan(card)
   };
 }

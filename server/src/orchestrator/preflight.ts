@@ -1,6 +1,7 @@
 import { canonicalVendor, isLiveRunner, type RouteRole } from "@infinite-arms/shared";
 import type { GithubGateway, ProviderRegistry } from "../contracts.js";
 import { evaluatePaths } from "./protect.js";
+import { planBlocksWork, planScopeBlockReason } from "./plan-scope.js";
 import { Halt, type RunState } from "./state.js";
 import { assertRepoReady, resolveBaseSha } from "./worktree.js";
 
@@ -19,6 +20,9 @@ export function checkRoutes(state: RunState, providers: ProviderRegistry): void 
   }
   if (run.mode === "build" && rules.requirePlanApproval && card.planApproval !== "approved") {
     throw new Halt("blocked", "Plan approval required: approve this card's Plan Card before starting a build.");
+  }
+  if (run.mode !== "plan" && state.plan && planBlocksWork(state.plan, rules)) {
+    throw new Halt("blocked", planScopeBlockReason(rules));
   }
 
   const b = card.route.builder.provider;

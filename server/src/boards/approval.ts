@@ -1,5 +1,7 @@
 import type { Card, FactoryManifest } from "@infinite-arms/shared";
 import type { BoardApprovalResult, FactoryStore } from "../contracts.js";
+import type { PendingPlanLoader } from "../orchestrator/plan-scope.js";
+import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
 
 export const normalize = (value: string) => value.trim().toLowerCase();
 export const planMarker = (id?: string | null) => `<!-- infinite-arms:plan${id ? `=${id}` : ""} -->`;
@@ -21,12 +23,16 @@ interface History {
 
 /** Approval is valid only within the current plan or retry window. */
 export async function checkExternalApproval(
-  store: FactoryStore, manifest: FactoryManifest, card: Card, history: History
+  store: FactoryStore, manifest: FactoryManifest, card: Card, history: History, pendingPlan?: PendingPlanLoader
 ): Promise<BoardApprovalResult> {
   const approvers = new Set(manifest.board.approvers.map(normalize).filter(Boolean));
   if (!approvers.size) return rejected("No board.approvers configured; refusing unattended approval.");
   if (manifest.rules.requirePlanApproval && (!card.planRunId || card.planApproval === "none")) {
     return rejected("Generate a Plan Card before approving this card.");
+  }
+  if (manifest.rules.requirePlanApproval && pendingPlan) {
+    const plan = pendingPlan(card);
+    if (plan && planBlocksWork(plan, manifest.rules)) return rejected(planScopeBlockReason(manifest.rules));
   }
 
   const latest = store.listRunsForCard(card.id, 1)[0];

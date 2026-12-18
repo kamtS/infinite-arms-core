@@ -17,6 +17,7 @@ import {
   RouteRole,
   canonicalVendor
 } from "./domain.js";
+import type { MaxPlanSize } from "./plan-card.js";
 import {
   SUPPORT_BRANDING_MODES,
   SUPPORT_EFFORTS,
@@ -102,6 +103,8 @@ export interface FactoryManifest {
   rules: {
     maxOpenPrs: number;
     requirePlanApproval: boolean;
+    /** Largest plan size that may be approved or built (default M; L always needs splitting). */
+    maxPlanSize?: MaxPlanSize;
     protected: ProtectedRule[];
     denyCommands: string[];
     notes: string[];
@@ -560,6 +563,7 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
   const rulesObj = assertObject(root.rules, "$.rules", [
     "maxOpenPrs",
     "requirePlanApproval",
+    "maxPlanSize",
     "protected",
     "denyCommands",
     "notes"
@@ -583,6 +587,15 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
         ? rulesObj.requirePlanApproval
         : (() => {
             throw new FactoryConfigError("requirePlanApproval must be boolean", "$.rules.requirePlanApproval");
+          })();
+
+  const maxPlanSize =
+    rulesObj.maxPlanSize === undefined
+      ? undefined
+      : rulesObj.maxPlanSize === "S" || rulesObj.maxPlanSize === "M"
+        ? rulesObj.maxPlanSize
+        : (() => {
+            throw new FactoryConfigError('maxPlanSize must be "S" or "M"', "$.rules.maxPlanSize");
           })();
 
   if (!Array.isArray(rulesObj.protected)) {
@@ -756,6 +769,7 @@ export function parseManifest(raw: unknown, options: ParseManifestOptions = {}):
     rules: {
       maxOpenPrs,
       requirePlanApproval,
+      ...(maxPlanSize ? { maxPlanSize } : {}),
       protected: protectedRules,
       denyCommands,
       notes
