@@ -1,6 +1,7 @@
 import { isActiveRunStatus, planInputsChanged, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { BoardAdapter, Orchestrator, StartRunOptions } from "../contracts.js";
 import { planScopeDigest } from "../orchestrator/artifacts.js";
+import { planBlocksWork } from "../orchestrator/plan-scope.js";
 import { isSupportTaggedCard, shouldAutoPlanSupportCard, triageSyncedSupportCard } from "../support/triage.js";
 import { createBoardAdapter, type BoardAdapterDeps } from "./adapter.js";
 import { redactBoardOutput } from "./external.js";
@@ -139,6 +140,10 @@ export async function runDaemonTick(deps: DaemonDeps): Promise<DaemonTickSummary
         || current.planApproval !== card.planApproval || current.planRunId !== card.planRunId
         || store.listRunsForCard(card.id, 1)[0]?.id !== latest?.id || store.getActiveRunForCard(card.id)) return false;
       if (manifest.rules.requirePlanApproval && orchestrator.isPlanCurrent && !orchestrator.isPlanCurrent(current)) return false;
+      if (manifest.rules.requirePlanApproval && orchestrator.pendingPlanForCard) {
+        const plan = orchestrator.pendingPlanForCard(current);
+        if (plan && planBlocksWork(plan, manifest.rules)) return false;
+      }
       if (current.planApproval !== "approved") {
         if (!store.updateCard(card.id, { planApproval: "approved" })) return false;
         store.recordActivity({

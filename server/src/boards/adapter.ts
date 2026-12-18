@@ -1,5 +1,6 @@
 import type { FactoryManifest } from "@infinite-arms/shared";
 import type { BoardAdapter, FactoryStore, GithubGateway } from "../contracts.js";
+import type { PendingPlanLoader } from "../orchestrator/plan-scope.js";
 import { createAsanaBoardAdapter } from "./asana.js";
 import { createBuiltinBoardAdapter } from "./builtin.js";
 import type { ExternalBoardAdapter, RemoteBoardOptions } from "./external.js";
@@ -9,6 +10,7 @@ import { createTrelloBoardAdapter } from "./trello.js";
 export interface BoardAdapterDeps extends RemoteBoardOptions {
   store: FactoryStore;
   github: GithubGateway;
+  pendingPlan?: PendingPlanLoader;
 }
 
 export function createBoardAdapter(

@@ -1,6 +1,7 @@
 import { COLUMN_IDS, type Card, type FactoryManifest } from "@infinite-arms/shared";
 import { checkExternalApproval, type BoardAction } from "./approval.js";
 import type { FactoryStore } from "../contracts.js";
+import type { PendingPlanLoader } from "../orchestrator/plan-scope.js";
 import {
   boardPath, externalCardId, planComment,
   readJson, remoteRequest, resolveColumn, resultComment, trackExternalCards,
@@ -22,7 +23,9 @@ interface AsanaPage<T> {
   next_page?: { offset: string } | null;
 }
 
-export function createAsanaBoardAdapter(store: FactoryStore, options: RemoteBoardOptions = {}): ExternalBoardAdapter {
+export function createAsanaBoardAdapter(
+  store: FactoryStore, options: RemoteBoardOptions & { pendingPlan?: PendingPlanLoader } = {}
+): ExternalBoardAdapter {
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
   const cards = trackExternalCards(store, "asana");
@@ -112,7 +115,7 @@ export function createAsanaBoardAdapter(store: FactoryStore, options: RemoteBoar
             return [];
           });
         }
-      });
+      }, options.pendingPlan);
     },
     async moveCard(manifest, card, column) {
       const task = externalCardId(card, "asana");

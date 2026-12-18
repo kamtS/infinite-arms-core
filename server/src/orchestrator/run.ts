@@ -7,6 +7,7 @@ import { sanitizeOutput } from "../providers/cli.js";
 import { createArtifacts, planDigest } from "./artifacts.js";
 import { createDelivery } from "./delivery.js";
 import { createPhases } from "./phases.js";
+import { planBlocksWork, planScopeBlockReason } from "./plan-scope.js";
 import { checkPrLimit, checkRoutes, needsSignoff, openRemotePrs, resolveCheckout } from "./preflight.js";
 import { reserveRun } from "./reservation.js";
 import { checkCancelled, Halt, type RunState } from "./state.js";
@@ -216,6 +217,9 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
       } else {
         await planPhase(state);
       }
+      if (state.plan && planBlocksWork(state.plan, state.manifest.rules)) {
+        throw new Halt("blocked", planScopeBlockReason(state.manifest.rules));
+      }
       if (needsSignoff(state)) {
         finish(state, "planned");
         return;
@@ -314,6 +318,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
   return {
     startRun, cancelRun, cancelAllActiveRuns, drainActiveRuns, subscribe, waitForRun, runsDir,
     getRunArtifacts: artifacts.getRunArtifacts, readArtifact: artifacts.readArtifact,
-    isPlanCurrent: card => artifacts.currentPlan(card) !== null
+    isPlanCurrent: card => artifacts.currentPlan(card) !== null,
+    pendingPlanForCard: card => artifacts.currentPlan(card)
   };
 }

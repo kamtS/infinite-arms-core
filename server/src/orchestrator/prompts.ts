@@ -147,6 +147,9 @@ export function buildPlannerPrompt(input: PlannerPromptInput): string {
     "Affected Area: <the product area in everyday words>",
     "What I Need From You: <the single approval or decision the owner must give, or \"Just approve this plan\">",
     "",
+    "## Suggested split (only when Size is L)",
+    "<2-4 proposed child cards. For each: title, Size S or M, paths globs, and one acceptance check. Skip this section when Size is S or M.>",
+    "",
     "---",
     "",
     "## Technical Plan",
@@ -156,7 +159,7 @@ export function buildPlannerPrompt(input: PlannerPromptInput): string {
     "<bullets; call out any protected path explicitly>",
     "```",
     "",
-    "Rules: keep the top section free of file paths and technical terms. S = under a day and one area; M = a few days or two areas; L = needs splitting. If the work would touch a protected path, say so in the summary in plain words and list it under Risks."
+    "Rules: keep the top section free of file paths and technical terms. S = under a day and one area; M = a few days or two areas; L = needs splitting and cannot be approved until the owner creates smaller child cards from your suggested split. If the work would touch a protected path, say so in the summary in plain words and list it under Risks."
   ].join("\n");
 }
 

@@ -74,6 +74,7 @@ describe("prompts.ts", () => {
     expect(prompt).toContain("npm run typecheck");
     expect(prompt).toContain("Use npm.");
     expect(prompt).toContain("Size: <S|M|L>");
+    expect(prompt).toContain("Suggested split");
   });
 
   it("fences untrusted card text with a random token that the card cannot close", () => {
