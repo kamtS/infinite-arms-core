@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  parsePlanSize, planSizeBlocked, extractPlainEnglishSummary, planTooLargeMessage
+  parsePlanSize, parseSuggestedSplit, planSizeBlocked, extractPlainEnglishSummary, planTooLargeMessage
 } from "@infinite-arms/shared";
 
 const samplePlan = `# Plan Card: Big release
@@ -13,7 +13,8 @@ Affected Area: Checkout
 What I Need From You: Just approve this plan
 
 ## Suggested split (only when Size is L)
-- Child A (Size S): paths \`web/**\`, verify saved state on reload.
+- Cart UI | Size: S | Paths: \`web/**\`, shared/** | Check: saved state survives reload
+- Payment | Size: L | Paths: x | Check: nope
 
 ---
 
@@ -40,5 +41,12 @@ describe("plan-card", () => {
     expect(planSizeBlocked("M", "S")).toBe(true);
     expect(planSizeBlocked("L", "M")).toBe(true);
     expect(planTooLargeMessage()).toContain("Size L");
+  });
+
+  it("parses suggested child cards and skips invalid sizes", () => {
+    expect(parseSuggestedSplit(samplePlan)).toEqual([
+      { title: "Cart UI", size: "S", paths: ["web/**", "shared/**"], check: "saved state survives reload" }
+    ]);
+    expect(parseSuggestedSplit("nothing")).toEqual([]);
   });
 });

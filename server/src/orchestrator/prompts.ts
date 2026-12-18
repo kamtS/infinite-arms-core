@@ -148,7 +148,7 @@ export function buildPlannerPrompt(input: PlannerPromptInput): string {
     "What I Need From You: <the single approval or decision the owner must give, or \"Just approve this plan\">",
     "",
     "## Suggested split (only when Size is L)",
-    "<2-4 proposed child cards. For each: title, Size S or M, paths globs, and one acceptance check. Skip this section when Size is S or M.>",
+    "<2-4 bullets, one per child card, exactly: `- <title> | Size: S or M | Paths: <comma-separated globs> | Check: <one acceptance check>`. Skip this section when Size is S or M.>",
     "",
     "---",
     "",
