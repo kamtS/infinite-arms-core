@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ArtifactName, BundleSuggestion, Card, Run, RunArtifacts, UpdateCardRequest } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { Banner } from "./dialog";
@@ -70,15 +70,20 @@ function BundleSuggestions({ cardId, selected, onSelect }: {
   onSelect: (id: string | null) => void;
 }) {
   const [suggestions, setSuggestions] = useState<BundleSuggestion[]>([]);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
 
   useEffect(() => {
     let cancelled = false;
-    void api.bundleSuggestions(cardId).then(
-      (value) => { if (!cancelled) setSuggestions(value.suggestions); },
-      () => { if (!cancelled) setSuggestions([]); }
-    );
+    // A selection that is no longer offered must not be sent invisibly with the approval.
+    const apply = (list: BundleSuggestion[]) => {
+      if (cancelled) return;
+      setSuggestions(list);
+      if (selectedRef.current && !list.some((item) => item.id === selectedRef.current)) onSelect(null);
+    };
+    void api.bundleSuggestions(cardId).then((value) => apply(value.suggestions), () => apply([]));
     return () => { cancelled = true; };
-  }, [cardId]);
+  }, [cardId, onSelect]);
 
   if (suggestions.length === 0) return null;
   return (
