@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { ArtifactName, Card, Run, RunArtifacts, UpdateCardRequest } from "@infinite-arms/shared";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { ArtifactName, BundleSuggestion, Card, Run, RunArtifacts, UpdateCardRequest } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { Banner } from "./dialog";
 
@@ -24,6 +24,7 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, onApprove }: {
   onApprove: (body: UpdateCardRequest) => void;
 }) {
   const [tab, setTab] = useState<ArtifactName | null>(null);
+  const [bundleId, setBundleId] = useState<string | null>(null);
   const selected = tab ?? (card.planApproval === "pending" || !artifacts?.pr_preview ? "plan" : "pr_preview");
   const source = artifactSource(card, run, selected);
   const available = source !== run.id || Boolean(artifacts?.[selected]);
@@ -45,7 +46,14 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, onApprove }: {
           name={selected}
           busy={busy}
           onApprove={selected === "plan" && card.planApproval === "pending"
-            ? () => onApprove({ planApproval: "approved", ...(card.planRunId ? { planRunId: source } : {}) })
+            ? () => onApprove({
+              planApproval: "approved",
+              ...(card.planRunId ? { planRunId: source } : {}),
+              ...(bundleId ? { bundleCardId: bundleId } : {})
+            })
+            : undefined}
+          before={selected === "plan" && card.planApproval === "pending"
+            ? <BundleSuggestions cardId={card.id} selected={bundleId} onSelect={setBundleId} />
             : undefined}
         />
       ) : (
@@ -55,11 +63,53 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, onApprove }: {
   );
 }
 
-function ArtifactText({ source, name, busy, onApprove }: {
+/** Other open cards that touch the same code. A person picks at most one; it joins the approved scope. */
+function BundleSuggestions({ cardId, selected, onSelect }: {
+  cardId: string;
+  selected: string | null;
+  onSelect: (id: string | null) => void;
+}) {
+  const [suggestions, setSuggestions] = useState<BundleSuggestion[]>([]);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+
+  useEffect(() => {
+    let cancelled = false;
+    // A selection that is no longer offered must not be sent invisibly with the approval.
+    const apply = (list: BundleSuggestion[]) => {
+      if (cancelled) return;
+      setSuggestions(list);
+      if (selectedRef.current && !list.some((item) => item.id === selectedRef.current)) onSelect(null);
+    };
+    void api.bundleSuggestions(cardId).then((value) => apply(value.suggestions), () => apply([]));
+    return () => { cancelled = true; };
+  }, [cardId, onSelect]);
+
+  if (suggestions.length === 0) return null;
+  return (
+    <fieldset className="stack tight">
+      <legend>Carry-along cards (optional)</legend>
+      <p className="hint">These cards touch the same code. Pick one to build together; it joins the approved scope.</p>
+      {suggestions.map((item) => (
+        <label key={item.id}>
+          <input
+            type="checkbox"
+            checked={selected === item.id}
+            onChange={(event) => onSelect(event.target.checked ? item.id : null)}
+          />{" "}
+          {item.title} (Size {item.size}, shares {item.sharedPaths.join(", ")})
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+function ArtifactText({ source, name, busy, onApprove, before }: {
   source: string;
   name: ArtifactName;
   busy: boolean;
   onApprove?: () => void;
+  before?: ReactNode;
 }) {
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +128,7 @@ function ArtifactText({ source, name, busy, onApprove }: {
   return (
     <>
       <pre className={name === "diff" ? "artifact clip" : "artifact"}>{text}</pre>
+      {onApprove ? before : null}
       {onApprove ? (
         <button type="button" onClick={onApprove} disabled={busy || !text.trim()}>Approve plan</button>
       ) : null}

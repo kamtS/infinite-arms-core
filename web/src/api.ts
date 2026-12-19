@@ -1,6 +1,7 @@
 import { factoryFetch } from "./session";
 import type {
   ApiErrorBody,
+  BundleSuggestion,
   ArtifactName,
   BoardWithCounts,
   Card,
@@ -394,6 +395,12 @@ export const api = {
     return request(`/api/runs/${encodeURIComponent(runId)}/artifacts/${name}`, {
       accept: "text/plain, text/markdown, */*"
     }).then(({ text }) => text);
+  },
+
+  bundleSuggestions(cardId: string): Promise<{ suggestions: BundleSuggestion[]; truncated?: boolean }> {
+    return request(`/api/cards/${encodeURIComponent(cardId)}/bundle-suggestions`).then(
+      ({ parsed }) => parsed as { suggestions: BundleSuggestion[]; truncated?: boolean }
+    );
   },
 
   cancelRun(runId: string): Promise<Run> {
