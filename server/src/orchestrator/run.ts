@@ -120,6 +120,18 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     return current;
   }
 
+  /** The accepted carry-along card ships in the same PR, so it follows the main card into review. */
+  function followBundledCard(id: string | null | undefined, productSlug: string, runId: string, prUrl?: string | null): void {
+    const bundled = id ? store.getCard(id) : null;
+    if (!bundled || bundled.productSlug !== productSlug || !["intake", "ready"].includes(bundled.column)) return;
+    store.updateCard(bundled.id, { column: "in_review", ...(prUrl ? { prUrl } : {}) });
+    store.recordActivity({
+      productSlug, cardId: bundled.id, cardTitle: bundled.title, kind: "column_change",
+      summary: `Moved to in_review: bundled into factory run ${runId}`,
+      fromColumn: bundled.column, toColumn: "in_review"
+    });
+  }
+
   function finish(state: RunState, status: "planned" | "blocked" | "failed" | "pr_ready", reason?: string): void {
     const error = reason ? sanitizeOutput(reason) : null;
     const { card, run, verdict, prUrl } = state;
@@ -137,6 +149,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
         ...(status === "pr_ready" ? { planApproval: "none", planRunId: null } : {}),
         ...(prUrl ? { prUrl } : {})
       });
+      if (status === "pr_ready") followBundledCard(card.bundleCardId, card.productSlug, run.id, prUrl);
       store.recordActivity({
         productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "run_finished",
         summary: error ? `${run.mode} run ${status}: ${error}` : `${run.mode} run ${status}`,
