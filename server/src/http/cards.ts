@@ -130,10 +130,16 @@ export function cardRoutes(
         size: otherPlan ? parsePlanSize(otherPlan) : null
       };
     };
-    const acceptedIds = new Set([req.query.accepted ?? []].flat().map(String));
-    const open = store.listCards(current.productSlug).filter(other => other.id !== current.id && other.column !== "done");
-    const candidates = open.filter(other => !acceptedIds.has(other.id)).map(read);
-    const accepted = open.filter(other => acceptedIds.has(other.id)).map(read);
+    const selected = req.query.accepted === undefined ? [] : [req.query.accepted].flat();
+    const acceptedIds = new Set(selected.map(id => text(id, "accepted card ID")));
+    const available = store.listCards(current.productSlug).filter(other =>
+      other.id !== current.id && (other.column === "intake" || other.column === "ready")
+    );
+    if ([...acceptedIds].some(id => !available.some(other => other.id === id))) {
+      throw new FactoryHttpError(400, "invalid_bundle_selection", "Select an available card from this product.");
+    }
+    const candidates = available.filter(other => !acceptedIds.has(other.id)).map(read);
+    const accepted = available.filter(other => acceptedIds.has(other.id)).map(read);
     const suggestions = suggestBundles(
       [...current.paths, ...extractPlanPaths(plan)], parsePlanSize(plan), candidates,
       { maxPlanSize: manifest.rules.maxPlanSize, accepted }
