@@ -316,6 +316,7 @@ describe("orchestrator demo flow", () => {
       expect(prompts[role]).toContain("Accepted bundled cards");
       expect(prompts[role]).toContain("Fix receipt tax label");
     }
+    expect(store.getCard("card_2")?.column).toBe("in_review");
   });
 
   it("runs plan → build → verify → review and writes all five artifacts", async () => {
