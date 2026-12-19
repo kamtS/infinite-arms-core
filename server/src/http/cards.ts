@@ -9,6 +9,8 @@ import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope
 import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
 import { bodyFields, invalidBody, oneOf, strings, text, validateRoute } from "./validation.js";
 
+const MAX_BUNDLE_CANDIDATES = 100;
+
 export function cardRoutes(
   store: FactoryStore, github: GithubGateway, orchestrator: Orchestrator, providers: ProviderRegistry
 ): Router {
@@ -132,19 +134,23 @@ export function cardRoutes(
     };
     const selected = req.query.accepted === undefined ? [] : [req.query.accepted].flat();
     const acceptedIds = new Set(selected.map(id => text(id, "accepted card ID")));
+    if (acceptedIds.size > 1) {
+      throw new FactoryHttpError(400, "invalid_bundle_selection", "A bundle can contain at most two Size S cards.");
+    }
     const available = store.listCards(current.productSlug).filter(other =>
       other.id !== current.id && (other.column === "intake" || other.column === "ready")
     );
     if ([...acceptedIds].some(id => !available.some(other => other.id === id))) {
       throw new FactoryHttpError(400, "invalid_bundle_selection", "Select an available card from this product.");
     }
-    const candidates = available.filter(other => !acceptedIds.has(other.id)).map(read);
+    const remaining = available.filter(other => !acceptedIds.has(other.id));
+    const candidates = remaining.slice(0, MAX_BUNDLE_CANDIDATES).map(read);
     const accepted = available.filter(other => acceptedIds.has(other.id)).map(read);
     const suggestions = suggestBundles(
       [...current.paths, ...extractPlanPaths(plan)], parsePlanSize(plan), candidates,
       { maxPlanSize: manifest.rules.maxPlanSize, accepted }
     );
-    res.json({ suggestions });
+    res.json({ suggestions, truncated: remaining.length > MAX_BUNDLE_CANDIDATES });
   });
 
   api.get("/cards/:cardId", (req, res) => {

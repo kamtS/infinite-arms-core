@@ -243,6 +243,47 @@ setTimeout(() => {
     await client.get("/api/cards/missing/bundle-suggestions").expect(404);
   });
 
+  it("caps bundle candidate plan reads and still counts a selected older card", async () => {
+    const plan = "## Plain-English Summary\n\nSize: S\n\n## Files\n\n- `web/src/checkout.ts`\n";
+    const current = store.createCard({
+      id: "bundle-current", productSlug: "work", boardId: "global", column: "ready",
+      priority: "none", kind: "bug", title: "Current", body: "", paths: [],
+      issue: null, route: manifest.route, labelSync: "not-applicable"
+    });
+    for (let index = 0; index < 101; index++) {
+      store.createCard({
+        id: `bundle-${index}`, productSlug: "work", boardId: "global", column: "ready",
+        priority: "none", kind: "bug", title: `Candidate ${index}`, body: "", paths: [],
+        issue: null, route: manifest.route, labelSync: "not-applicable"
+      });
+    }
+    const reads: string[] = [];
+    const orch: Orchestrator = {
+      ...fakeOrchestrator(),
+      pendingPlanForCard: card => { reads.push(card.id); return plan; }
+    };
+    client = request(makeApp({ orchestrator: orch }));
+    await client.get(`/api/cards/${current.id}/bundle-suggestions`).expect(200)
+      .expect(({ body }) => expect(body.truncated).toBe(true));
+    expect(reads).toHaveLength(101);
+    expect(reads).not.toContain("bundle-0");
+
+    reads.length = 0;
+    await client.get(`/api/cards/${current.id}/bundle-suggestions`).query({ accepted: "bundle-0" }).expect(200)
+      .expect(({ body }) => {
+        expect(body.suggestions).toEqual([]);
+        expect(body.truncated).toBe(false);
+      });
+    expect(reads).toHaveLength(102);
+    expect(reads).toContain("bundle-0");
+
+    reads.length = 0;
+    await client.get(`/api/cards/${current.id}/bundle-suggestions`)
+      .query({ accepted: ["bundle-0", "bundle-1"] }).expect(400)
+      .expect(({ body }) => expect(body.code).toBe("invalid_bundle_selection"));
+    expect(reads).toHaveLength(1);
+  });
+
   it("refuses plan approval when Size is L", async () => {
     const largePlan = "## Plain-English Summary\n\nToo big.\n\nSize: L\n";
     const orch: Orchestrator = {
