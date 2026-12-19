@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Router } from "express";
 import {
-  CARD_KINDS, COLUMN_IDS, PRIORITIES, extractPlanPaths, parsePlanSize, planInputsChanged, suggestBundles,
+  CARD_KINDS, COLUMN_IDS, PRIORITIES, extractPlanPaths, parseSuggestedSplit, parsePlanSize, planInputsChanged, suggestBundles,
   type BundleCandidate, type Card, type FactoryManifest, type RouteConfig, type UpdateCardRequest
 } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry } from "../contracts.js";
@@ -189,6 +189,43 @@ export function cardRoutes(
     }
     res.json({ card: updated });
   }));
+
+  // A person accepts the planner's suggested split: create the child cards, linked back to the parent.
+  api.post("/cards/:cardId/split", (req, res) => {
+    bodyFields(req.body, []);
+    const created = store.transaction(() => {
+      const parent = card(req.params.cardId);
+      const plan = orchestrator.pendingPlanForCard?.(parent) ?? null;
+      if (!plan || parsePlanSize(plan) !== "L") {
+        throw new FactoryHttpError(409, "split_not_needed", "Only a card with a Size L Plan Card can be split.");
+      }
+      const children = parseSuggestedSplit(plan);
+      if (!children.length) {
+        throw new FactoryHttpError(409, "split_missing", "The Plan Card has no suggested split. Re-run the plan.");
+      }
+      const link = `Split from "${parent.title}" (card ${parent.id}).`;
+      if (store.listCards(parent.productSlug, parent.boardId).some((c) => c.body.includes(link))) {
+        throw new FactoryHttpError(409, "already_split", "This card has already been split.");
+      }
+      const made = children.map((child) => store.createCard({
+        id: randomUUID(), productSlug: parent.productSlug, boardId: parent.boardId, column: "intake",
+        kind: parent.kind, priority: parent.priority, title: child.title,
+        body: [link, child.check ? `Acceptance check: ${child.check}` : "", `Size: ${child.size}`].filter(Boolean).join("\n\n"),
+        paths: child.paths, issue: null, route: parent.route, labelSync: "not-applicable"
+      }));
+      for (const c of made) {
+        store.recordActivity({
+          productSlug: c.productSlug, cardId: c.id, cardTitle: c.title, kind: "card_created", summary: "Created from a split."
+        });
+      }
+      store.recordActivity({
+        productSlug: parent.productSlug, cardId: parent.id, cardTitle: parent.title, kind: "card_created",
+        summary: `Split into ${made.length} smaller cards.`
+      });
+      return made;
+    });
+    res.status(201).json({ cards: created });
+  });
 
   api.post("/cards/:cardId/publish", asyncRoute<{ cardId: string }>(async (req, res) => {
     bodyFields(req.body, []);

@@ -253,6 +253,17 @@ setTimeout(() => {
     });
   });
 
+  it("creates linked child cards when the owner accepts a suggested split", async () => {
+    const plan = "## Plain-English Summary\n\nSize: L\n\n## Suggested split\n- One | Size: S | Paths: a/** | Check: works\n- Two | Size: M | Paths: b/** | Check: also works\n\n---\n";
+    client = request(makeApp({ orchestrator: { ...fakeOrchestrator(), pendingPlanForCard: () => plan } }));
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "split").send(createBody).expect(201);
+    const id = created.body.card.id;
+    const res = await client.post(`/api/cards/${id}/split`).send({}).expect(201);
+    expect(res.body.cards.map((c: { title: string }) => c.title)).toEqual(["One", "Two"]);
+    expect(res.body.cards[0].body).toContain(id);
+    await client.post(`/api/cards/${id}/split`).send({}).expect(409).expect(({ body }) => expect(body.code).toBe("already_split"));
+  });
+
   it("guards the exact plan reviewed and validates scope inside the approval write", async () => {
     const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "scoped").send(createBody).expect(201);
     const path = `/api/cards/${created.body.card.id}`;
