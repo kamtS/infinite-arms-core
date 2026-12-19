@@ -231,6 +231,15 @@ setTimeout(() => {
     plans.set(big, plan("M", "web/src/checkout.ts"));
     const { body } = await client.get(`/api/cards/${current}/bundle-suggestions`).expect(200);
     expect(body.suggestions.map((s: { id: string }) => s.id)).toEqual([near]);
+    await client.get(`/api/cards/${current}/bundle-suggestions`).query({ accepted: near }).expect(200)
+      .expect(({ body }) => expect(body.suggestions).toEqual([]));
+    await client.get(`/api/cards/${current}/bundle-suggestions`).query({ accepted: "missing" }).expect(400)
+      .expect(({ body }) => expect(body.code).toBe("invalid_bundle_selection"));
+    await client.get(`/api/cards/${current}/bundle-suggestions`).query({ accepted: current }).expect(400);
+    store.updateCard(near, { column: "building" });
+    await client.get(`/api/cards/${current}/bundle-suggestions`).expect(200)
+      .expect(({ body }) => expect(body.suggestions).toEqual([]));
+    await client.get(`/api/cards/${current}/bundle-suggestions`).query({ accepted: near }).expect(400);
     await client.get("/api/cards/missing/bundle-suggestions").expect(404);
   });
 
