@@ -214,6 +214,26 @@ setTimeout(() => {
       .expect(({ body }) => expect(body.card.planApproval).toBe("pending"));
   });
 
+  it("suggests open cards that share plan paths, under the size cap", async () => {
+    const plans = new Map<string, string>();
+    const orch: Orchestrator = { ...fakeOrchestrator(), pendingPlanForCard: card => plans.get(card.id) ?? null };
+    client = request(makeApp({ orchestrator: orch }));
+    const make = async (key: string, title: string) =>
+      (await client.post("/api/products/work/cards").set("Idempotency-Key", key).send({ ...createBody, title }).expect(201)).body.card.id as string;
+    const current = await make("b1", "Current");
+    const near = await make("b2", "Near");
+    const far = await make("b3", "Far");
+    const big = await make("b4", "Big");
+    const plan = (size: string, path: string) => `## Plain-English Summary\n\nSize: ${size}\n\n## Files\n\n- \`${path}\`\n`;
+    plans.set(current, plan("S", "web/src/checkout.ts"));
+    plans.set(near, plan("S", "web/src/checkout.ts"));
+    plans.set(far, plan("S", "server/src/other.ts"));
+    plans.set(big, plan("M", "web/src/checkout.ts"));
+    const { body } = await client.get(`/api/cards/${current}/bundle-suggestions`).expect(200);
+    expect(body.suggestions.map((s: { id: string }) => s.id)).toEqual([near]);
+    await client.get("/api/cards/missing/bundle-suggestions").expect(404);
+  });
+
   it("refuses plan approval when Size is L", async () => {
     const largePlan = "## Plain-English Summary\n\nToo big.\n\nSize: L\n";
     const orch: Orchestrator = {

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Router } from "express";
 import {
-  CARD_KINDS, COLUMN_IDS, PRIORITIES, planInputsChanged,
-  type Card, type FactoryManifest, type RouteConfig, type UpdateCardRequest
+  CARD_KINDS, COLUMN_IDS, PRIORITIES, extractPlanPaths, parsePlanSize, planInputsChanged, suggestBundles,
+  type BundleCandidate, type Card, type FactoryManifest, type RouteConfig, type UpdateCardRequest
 } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry } from "../contracts.js";
 import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
@@ -111,6 +111,34 @@ export function cardRoutes(
       return json;
     });
     res.status(201).type("json").send(response);
+  });
+
+  /** Other open cards that touch the same code as this card's plan. Suggestions only; nothing is accepted here. */
+  api.get("/cards/:cardId/bundle-suggestions", (req, res) => {
+    const current = card(req.params.cardId);
+    const { manifest } = product(current.productSlug);
+    const plan = orchestrator.pendingPlanForCard?.(current) ?? null;
+    if (!plan) {
+      res.json({ suggestions: [] });
+      return;
+    }
+    const read = (other: Card): BundleCandidate => {
+      const otherPlan = orchestrator.pendingPlanForCard?.(other) ?? null;
+      return {
+        id: other.id, title: other.title,
+        paths: [...other.paths, ...(otherPlan ? extractPlanPaths(otherPlan) : [])],
+        size: otherPlan ? parsePlanSize(otherPlan) : null
+      };
+    };
+    const acceptedIds = new Set([req.query.accepted ?? []].flat().map(String));
+    const open = store.listCards(current.productSlug).filter(other => other.id !== current.id && other.column !== "done");
+    const candidates = open.filter(other => !acceptedIds.has(other.id)).map(read);
+    const accepted = open.filter(other => acceptedIds.has(other.id)).map(read);
+    const suggestions = suggestBundles(
+      [...current.paths, ...extractPlanPaths(plan)], parsePlanSize(plan), candidates,
+      { maxPlanSize: manifest.rules.maxPlanSize, accepted }
+    );
+    res.json({ suggestions });
   });
 
   api.get("/cards/:cardId", (req, res) => {
