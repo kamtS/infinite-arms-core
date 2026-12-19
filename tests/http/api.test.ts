@@ -243,6 +243,35 @@ setTimeout(() => {
     await client.get("/api/cards/missing/bundle-suggestions").expect(404);
   });
 
+  it("accepts a shared Size S card with plan approval and clears it when scope changes", async () => {
+    const plan = "Size: S\n\n## Files\n- `web/src/checkout.ts`\n";
+    const plans = new Map<string, string>();
+    client = request(makeApp({ orchestrator: {
+      ...fakeOrchestrator(), isPlanCurrent: () => true,
+      pendingPlanForCard: card => plans.get(card.id) ?? null
+    } }));
+    const make = async (key: string) =>
+      (await client.post("/api/products/work/cards").set("Idempotency-Key", key).send(createBody).expect(201)).body.card.id as string;
+    const current = await make("bundle-approve-base");
+    const selected = await make("bundle-approve-other");
+    const unrelated = await make("bundle-approve-far");
+    plans.set(current, plan);
+    plans.set(selected, plan);
+    plans.set(unrelated, "Size: S\n\n## Files\n- `server/src/other.ts`\n");
+    await client.post(`/api/cards/${current}/runs`).send({ mode: "plan" }).expect(201);
+    store.updateRun("run", { status: "planned" });
+    store.updateCard(current, { planApproval: "pending", planRunId: "run" });
+
+    await client.patch(`/api/cards/${current}`).send({ bundleCardId: selected }).expect(400);
+    await client.patch(`/api/cards/${current}`).send({ planApproval: "approved", bundleCardId: unrelated }).expect(409)
+      .expect(({ body }) => expect(body.code).toBe("bundle_unavailable"));
+    await client.patch(`/api/cards/${current}`).send({ planApproval: "approved", bundleCardId: selected }).expect(200)
+      .expect(({ body }) => expect(body.card.bundleCardId).toBe(selected));
+    expect(store.getCard(current)?.bundleCardId).toBe(selected);
+    await client.patch(`/api/cards/${current}`).send({ body: "Changed scope" }).expect(200)
+      .expect(({ body }) => expect(body.card.bundleCardId).toBeNull());
+  });
+
   it("caps bundle candidate plan reads and still counts a selected older card", async () => {
     const plan = "## Plain-English Summary\n\nSize: S\n\n## Files\n\n- `web/src/checkout.ts`\n";
     const current = store.createCard({

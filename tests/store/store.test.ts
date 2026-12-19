@@ -39,6 +39,7 @@ describe("SQLite store", () => {
       const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
       const db = new DatabaseSync(file);
       db.exec(`ALTER TABLE cards DROP COLUMN plan_run_id;
+        ALTER TABLE cards DROP COLUMN bundle_card_id;
         ALTER TABLE runs DROP COLUMN plan_digest;
         UPDATE cards SET plan_approval = 'approved';
         PRAGMA user_version = 1;`);

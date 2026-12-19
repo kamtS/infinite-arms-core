@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { planInputsChanged, type Card, type ColumnId, type RouteRole, type Run, type RunStatus } from "@infinite-arms/shared";
+import { extractPlanPaths, parsePlanSize, planInputsChanged, suggestBundles, type Card, type ColumnId, type RouteRole, type Run, type RunStatus } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry, RunEventRecord, StartRunOptions } from "../contracts.js";
 import { sanitizeOutput } from "../providers/cli.js";
 import { createArtifacts, planDigest } from "./artifacts.js";
@@ -114,7 +114,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     if (current.issue?.state === "closed" && state.card.issue?.state === "open") {
       throw new Halt("blocked", "The linked issue closed while the run was active.");
     }
-    if (planInputsChanged(state.card, current)) {
+    if (planInputsChanged(state.card, current) || state.card.bundleCardId !== current.bundleCardId) {
       throw new Halt("blocked", "Card scope changed during the run. Generate a fresh Plan Card.");
     }
     return current;
@@ -133,7 +133,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
       })!;
       store.updateCard(card.id, {
         latestRunStatus: status, latestError: error, latestVerdict: verdict,
-        ...(status === "planned" ? { planApproval: "pending", planRunId: run.id } : {}),
+        ...(status === "planned" ? { planApproval: "pending", planRunId: run.id, bundleCardId: null } : {}),
         ...(status === "pr_ready" ? { planApproval: "none", planRunId: null } : {}),
         ...(prUrl ? { prUrl } : {})
       });
@@ -192,6 +192,19 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
             artifacts.currentPlan(current) !== state.plan) {
           throw new Halt("blocked", "Plan approval changed before the build. Check the Plan Card again.");
         }
+      }
+      if (current.bundleCardId) {
+        const bundled = store.getCard(current.bundleCardId);
+        const bundledPlan = bundled && artifacts.currentPlan(bundled);
+        if (!bundled || bundled.productSlug !== current.productSlug ||
+            !["intake", "ready"].includes(bundled.column) || store.getActiveRunForCard(bundled.id) || !bundledPlan ||
+            !suggestBundles([...current.paths, ...extractPlanPaths(state.plan)], parsePlanSize(state.plan), [{
+              id: bundled.id, title: bundled.title,
+              paths: [...bundled.paths, ...extractPlanPaths(bundledPlan)], size: parsePlanSize(bundledPlan)
+            }], { maxPlanSize: state.manifest.rules.maxPlanSize }).length) {
+          throw new Halt("blocked", "The accepted bundled card changed. Review the bundle before building.");
+        }
+        state.bundledCards = [{ title: bundled.title, body: bundled.body }];
       }
       // Spend approval before invoking a writer. A crash or failure leaves the
       // original plan available for an explicit retry, unless its scope changed.

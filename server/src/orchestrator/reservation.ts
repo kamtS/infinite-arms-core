@@ -70,7 +70,7 @@ export function reserveRun(deps: ReservationDeps, cardId: string, options: Start
     store.updateCard(cardId, { latestRunStatus: "queued", latestError: null, latestVerdict: null });
     return {
       run, card, manifest, demo, runDir, publishPr: options.publishPr === true,
-      controller: new AbortController(), linked: [], plan: "", changed: [], stat: "",
+      controller: new AbortController(), linked: [], plan: "", bundledCards: [], changed: [], stat: "",
       verification: "", verdict: null, prUrl: null, publishNote: null
     };
   });

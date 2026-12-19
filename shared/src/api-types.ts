@@ -111,6 +111,8 @@ export interface UpdateCardRequest {
   planApproval?: PlanApprovalState;
   /** When approving, reject a plan that has since been replaced. */
   planRunId?: string;
+  /** Accept one suggested card as part of this plan's approved scope. */
+  bundleCardId?: string | null;
 }
 
 export interface CardDetailResponse {
