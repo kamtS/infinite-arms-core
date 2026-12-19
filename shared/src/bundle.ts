@@ -42,7 +42,7 @@ export function extractPlanPaths(markdown: string): string[] {
 
 /** Directory prefix of a glob up to its first wildcard segment, e.g. `web/src/**` → `web/src`. */
 function globBase(glob: string): string {
-  const parts = glob.replace(/^\.\//, "").split("/");
+  const parts = glob.replace(/^\.\//, "").split("/").filter(Boolean);
   const keep: string[] = [];
   for (const part of parts) {
     if (/[*?{[]/.test(part)) break;

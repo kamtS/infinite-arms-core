@@ -15,6 +15,7 @@ describe("bundle suggestions", () => {
     expect(pathsOverlap("web/src/a.ts", "web/src/b.ts")).toBe(false);
     expect(pathsOverlap("web/src/**", "server/src/**")).toBe(false);
     expect(pathsOverlap("web/src", "web/srcx/a.ts")).toBe(false);
+    expect(pathsOverlap("web/src/", "web/src/card.tsx")).toBe(true);
   });
 
   it("enforces the size cap", () => {
