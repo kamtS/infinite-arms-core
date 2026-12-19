@@ -126,3 +126,8 @@ export const supportMetadataMigration = `
 ALTER TABLE cards ADD COLUMN support_json TEXT;
 PRAGMA user_version = 3;
 `;
+
+export const bundleCardMigration = `
+ALTER TABLE cards ADD COLUMN bundle_card_id TEXT REFERENCES cards(id);
+PRAGMA user_version = 4;
+`;

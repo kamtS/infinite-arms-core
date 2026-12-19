@@ -296,6 +296,28 @@ describe("orchestrator guardrails (demo)", () => {
 });
 
 describe("orchestrator demo flow", () => {
+  it("passes an accepted card to both builder and reviewer as approved scope", async () => {
+    const base = createProviders({ NODE_ENV: "test", PATH: "" });
+    const prompts: Partial<Record<ProviderRunContext["role"], string>> = {};
+    const providers: ProviderRegistry = {
+      discover: () => base.discover(), getHealth: id => base.getHealth(id),
+      run: ctx => { prompts[ctx.role] = ctx.prompt; return base.run(ctx); }
+    };
+    const { orchestrator, store } = setup({ providers });
+    store.createCard({ ...makeCard({ id: "card_2", title: "Fix receipt tax label", body: "Update the tax label." }) });
+    for (const id of ["card_1", "card_2"]) {
+      const run = await orchestrator.startRun(id, { mode: "plan" });
+      expect((await orchestrator.waitForRun(run.id))?.status).toBe("planned");
+    }
+    store.updateCard("card_1", { planApproval: "approved", bundleCardId: "card_2" });
+    const build = await orchestrator.startRun("card_1", { mode: "build" });
+    expect((await orchestrator.waitForRun(build.id))?.status).toBe("pr_ready");
+    for (const role of ["builder", "reviewer"] as const) {
+      expect(prompts[role]).toContain("Accepted bundled cards");
+      expect(prompts[role]).toContain("Fix receipt tax label");
+    }
+  });
+
   it("runs plan → build → verify → review and writes all five artifacts", async () => {
     const { orchestrator, store, runsDir } = setup({ card: { planApproval: "approved" } });
     const seen: string[] = [];

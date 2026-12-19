@@ -6,7 +6,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, schema, supportMetadataMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -37,6 +37,7 @@ function cardFromRow(row: Row): Card {
     issue: row.issue_json === null ? null : JSON.parse(row.issue_json as string),
     route: JSON.parse(row.route_json as string), planApproval: row.plan_approval as Card["planApproval"],
     planRunId: row.plan_run_id as Card["planRunId"],
+    bundleCardId: row.bundle_card_id as Card["bundleCardId"],
     prUrl: row.pr_url as Card["prUrl"], labelSync: row.label_sync as Card["labelSync"],
     latestRunStatus: row.latest_run_status as Card["latestRunStatus"],
     latestVerdict: row.latest_verdict as Card["latestVerdict"], latestError: row.latest_error as Card["latestError"],
@@ -76,7 +77,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 3) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 4) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -87,6 +88,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         db.exec("PRAGMA user_version = 3;");
       }
     }
+    if (version < 4) db.exec(bundleCardMigration);
   });
 
   function transaction<T>(write: () => T): T {
@@ -247,11 +249,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         const current = getCard(id);
         if (!current) return null;
         if (patch.planApproval === "none" || planInputsChanged(current, patch)) {
-          patch = { ...patch, planApproval: "none", planRunId: null };
+          patch = { ...patch, planApproval: "none", planRunId: null, bundleCardId: null };
         }
         return updateRow("cards", id, patch, {
           boardId: "board_id", column: '"column"', priority: "priority", kind: "kind", title: "title", body: "body",
-          paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", planRunId: "plan_run_id", prUrl: "pr_url",
+          paths: "paths_json", issue: "issue_json", route: "route_json", planApproval: "plan_approval", planRunId: "plan_run_id", bundleCardId: "bundle_card_id", prUrl: "pr_url",
           labelSync: "label_sync", latestRunStatus: "latest_run_status", latestVerdict: "latest_verdict",
           latestError: "latest_error", support: "support_json", updatedAt: "updated_at"
         }, cardFromRow, { updatedAt: now() });

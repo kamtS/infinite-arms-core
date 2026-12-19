@@ -42,6 +42,9 @@ export function cardRoutes(
       // "pending" is set only by a finished plan run; clients may approve or clear.
       patch.planApproval = oneOf(body.planApproval, ["none", "approved"] as const, "plan approval");
     }
+    if (body.bundleCardId !== undefined && patch.planApproval !== "approved") {
+      invalidBody("Only select a bundled card when approving a plan.");
+    }
     if (route) patch.route = route;
     const routeChanged = route && JSON.stringify(route) !== JSON.stringify(current.route);
     if (routeChanged || patch.planApproval === "approved") {
@@ -62,6 +65,28 @@ export function cardRoutes(
       const plan = orchestrator.pendingPlanForCard?.(current) ?? null;
       if (plan && planBlocksWork(plan, manifest.rules)) {
         throw new FactoryHttpError(409, "plan_too_large", planScopeBlockReason(manifest.rules));
+      }
+    }
+    if (patch.planApproval === "approved") {
+      patch.bundleCardId = null;
+      if (body.bundleCardId !== undefined) {
+        const selected = card(text(body.bundleCardId, "bundled card ID"));
+        if (selected.id === current.id || selected.productSlug !== current.productSlug ||
+            !["intake", "ready"].includes(selected.column) || store.getActiveRunForCard(selected.id)) {
+          throw new FactoryHttpError(409, "bundle_unavailable", "Select an available card from this product.");
+        }
+        const plan = orchestrator.pendingPlanForCard?.(current) ?? null;
+        const selectedPlan = orchestrator.pendingPlanForCard?.(selected) ?? null;
+        const suggestions = plan && selectedPlan ? suggestBundles(
+          [...current.paths, ...extractPlanPaths(plan)], parsePlanSize(plan), [{
+            id: selected.id, title: selected.title,
+            paths: [...selected.paths, ...extractPlanPaths(selectedPlan)], size: parsePlanSize(selectedPlan)
+          }], { maxPlanSize: manifest.rules.maxPlanSize }
+        ) : [];
+        if (!suggestions.length) {
+          throw new FactoryHttpError(409, "bundle_unavailable", "The selected card no longer shares this plan's paths within the size cap.");
+        }
+        patch.bundleCardId = selected.id;
       }
     }
     return patch;
@@ -160,7 +185,7 @@ export function cardRoutes(
 
   api.patch("/cards/:cardId", asyncRoute<{ cardId: string }>(async (req, res) => {
     const body = bodyFields(req.body, [
-      "column", "priority", "kind", "title", "body", "boardId", "paths", "route", "planApproval", "planRunId"
+      "column", "priority", "kind", "title", "body", "boardId", "paths", "route", "planApproval", "planRunId", "bundleCardId"
     ]);
     // Provider discovery can run CLI probes. Do that before taking the database write lock.
     let route: RouteConfig | undefined;

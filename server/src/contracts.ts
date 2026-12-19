@@ -109,6 +109,7 @@ export interface FactoryStore {
       route: RouteConfig;
       planApproval: PlanApprovalState;
       planRunId: string | null;
+      bundleCardId: string | null;
       prUrl: string | null;
       labelSync: LabelSyncState;
       latestRunStatus: RunStatus | null;

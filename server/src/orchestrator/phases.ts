@@ -85,6 +85,7 @@ export function createPhases(services: RunServices, writeArtifact: WriteArtifact
       manifest: state.manifest,
       card: state.card,
       plan: state.plan,
+      bundledCards: state.bundledCards,
       branch: state.run.branch,
       verifyProfiles: selectVerifyProfiles(state.manifest, state.card.paths, boardVerifyIds(state.card))
     });
@@ -195,6 +196,7 @@ export function createPhases(services: RunServices, writeArtifact: WriteArtifact
       manifest: state.manifest,
       card: state.card,
       plan: state.plan,
+      bundledCards: state.bundledCards,
       diffStat: state.stat,
       diff,
       verification: state.verification

@@ -132,6 +132,8 @@ export interface Card {
   planApproval: PlanApprovalState;
   /** Original Plan Card awaiting approval or available for a retry. */
   planRunId?: string | null;
+  /** Another card explicitly accepted with this plan, if any. */
+  bundleCardId?: string | null;
   prUrl: string | null;
   labelSync: LabelSyncState;
   latestRunStatus: RunStatus | null;

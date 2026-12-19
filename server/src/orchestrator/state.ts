@@ -1,5 +1,6 @@
 import type { Card, ColumnId, FactoryManifest, RouteRole, Run, RunStatus } from "@infinite-arms/shared";
 import type { FactoryStore, ProviderRegistry } from "../contracts.js";
+import type { BundledCard } from "./prompts.js";
 
 export class OrchestratorError extends Error {
   constructor(message: string, readonly code: string, readonly status: number) {
@@ -25,6 +26,7 @@ export interface RunState {
   controller: AbortController;
   linked: string[];
   plan: string;
+  bundledCards: BundledCard[];
   changed: string[];
   stat: string;
   verification: string;
