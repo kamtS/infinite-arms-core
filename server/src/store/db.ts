@@ -3,10 +3,10 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
+import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration, workerLeaseMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -45,6 +45,8 @@ function cardFromRow(row: Row): Card {
     createdAt: row.created_at as string, updatedAt: row.updated_at as string
   };
 }
+
+const activeStatuses = new Set<string>(ACTIVE_RUN_STATUSES);
 
 function runFromRow(row: Row): Run {
   return {
@@ -87,7 +89,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 6) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 7) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -104,6 +106,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "remote")) db.exec(workerLeaseMigration);
       else db.exec("PRAGMA user_version = 6;");
+    }
+    if (version < 7) {
+      const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "progress_seq")) db.exec(workerReportMigration);
+      else db.exec("PRAGMA user_version = 7;");
     }
   });
 
@@ -443,6 +450,37 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         workerId: row.worker_id as string | null, leaseId: row.lease_id as string | null,
         leaseExpiresAt: row.lease_expires_at as string | null
       } : null;
+    },
+    recordWorkerProgress(workerId, runId, leaseId, seq, events, status, leaseSeconds) {
+      return transaction(() => {
+        failLeasedRuns("lease_expires_at <= ?", now());
+        const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
+        if (!row || row.worker_id !== workerId || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
+          return { outcome: "lease_lost" as const, lastSeq: 0 };
+        }
+        const lastSeq = Number(row.progress_seq);
+        if (seq <= lastSeq) return { outcome: "duplicate" as const, lastSeq };
+        if (seq !== lastSeq + 1) return { outcome: "seq_gap" as const, lastSeq };
+        for (const data of events) this.appendRunEvent(runId, "log", data);
+        if (status) this.appendRunEvent(runId, "phase", { status });
+        db.prepare(`UPDATE runs SET progress_seq = ?, lease_expires_at = ?${status ? ", status = ?" : ""} WHERE id = ?`)
+          .run(...[seq, new Date(Date.now() + leaseSeconds * 1000).toISOString(), ...(status ? [status] : []), runId]);
+        return { outcome: "accepted" as const, lastSeq: seq };
+      });
+    },
+    recordWorkerResult(workerId, runId, leaseId, resultId, result) {
+      return transaction(() => {
+        const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
+        if (!row || row.worker_id !== workerId) return "stale_result" as const;
+        if (row.result_id === resultId) return "duplicate" as const;
+        if (row.result_id || row.lease_id !== leaseId || !activeStatuses.has(row.status as string) ||
+          row.base_sha !== result.baseSha) return "stale_result" as const;
+        if (String(row.lease_expires_at) <= now()) return "stale_result" as const;
+        db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, error = ?, finished_at = ?
+          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, result.error, now(), runId);
+        this.appendRunEvent(runId, "done", { status: result.status, verdict: result.verdict });
+        return "accepted" as const;
+      });
     },
     expireLeases() {
       return transaction(() => failLeasedRuns("lease_expires_at <= ?", now()));
