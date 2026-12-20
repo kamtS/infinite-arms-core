@@ -66,6 +66,10 @@ describe("protect.ts", () => {
     expect(checkCommandAllowed("rm -fr build", deny).allowed).toBe(false);
     expect(checkCommandAllowed("rm -r -f build", deny).allowed).toBe(false);
     expect(checkCommandAllowed("/bin/rm -rf build", deny).allowed).toBe(false);
+    for (const c of ["rm -rfv build", "rm -v -rf build", "rm -r build -f", "rm --recursive --force build", "git --bare push", "git --paginate push", "git --git-dir x push", "git --namespace=x push", "git -c a=b push"]) {
+      expect(checkCommandAllowed(c, deny).allowed, c).toBe(false);
+    }
+    expect(checkCommandAllowed("rm -r build", deny).allowed).toBe(true);
     expect(checkCommandAllowed("rm build/out.txt", deny).allowed).toBe(true);
     expect(checkCommandAllowed("git -C . status", deny).allowed).toBe(true);
   });

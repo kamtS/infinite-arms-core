@@ -182,32 +182,49 @@ function commandWords(command: string): string[] {
     .map((w) => (w.includes("/") && !w.startsWith("-") ? path.posix.basename(w) : w).toLowerCase());
 }
 
+const LONG_FLAG_ALIASES: Record<string, string> = { "--recursive": "r", "--force": "f" };
+const GIT_VALUE_OPTIONS = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+
+interface SplitCommand {
+  positional: string[];
+  flags: Set<string>;
+}
+
 /**
- * Fold equivalent spellings onto one form: `git -C dir -c k=v push` becomes
- * `git push`, and `rm -r -f` / `rm -fr` become `rm -fr`.
+ * Separate words from options so equivalent spellings compare equal:
+ * `git -C dir --bare push` has positional `git push`, and `rm -rfv`, `rm -r -f`
+ * and `rm --recursive --force` all carry the flags r and f. Value-taking git
+ * global options consume their argument.
  */
-function canonical(words: string[]): string[] {
-  const out: string[] = [];
+function splitCommand(words: string[]): SplitCommand {
+  const positional: string[] = [];
+  const flags = new Set<string>();
   for (let i = 0; i < words.length; i += 1) {
     const w = words[i]!;
-    if (out[out.length - 1] === "git") {
-      if (w === "-c" || w === "-C" || w === "--exec-path" || w === "--namespace") { i += 1; continue; }
-      if (w.startsWith("--git-dir") || w.startsWith("--work-tree") || w === "--no-pager" || w === "-p") continue;
-    }
-    if (/^-[a-z]+$/i.test(w)) {
-      const letters = new Set(w.slice(1).toLowerCase());
-      let j = i + 1;
-      while (j < words.length && /^-[a-z]+$/i.test(words[j]!)) {
-        for (const c of words[j]!.slice(1).toLowerCase()) letters.add(c);
-        j += 1;
-      }
-      out.push(`-${[...letters].sort().join("")}`);
-      i = j - 1;
+    const afterGit = positional[positional.length - 1] === "git";
+    if (afterGit && GIT_VALUE_OPTIONS.has(w)) {
+      i += 1;
       continue;
     }
-    out.push(w);
+    if (/^-[a-z]+$/i.test(w)) {
+      for (const c of w.slice(1)) flags.add(c);
+      continue;
+    }
+    if (w.startsWith("--") && w.length > 2) {
+      flags.add(LONG_FLAG_ALIASES[w] ?? w);
+      continue;
+    }
+    positional.push(w);
   }
-  return out;
+  return { positional, flags };
+}
+
+function matchesDeny(words: string[], needle: string[]): boolean {
+  if (containsSequence(words, needle)) return true;
+  const cmd = splitCommand(words);
+  const deny = splitCommand(needle);
+  if (!containsSequence(cmd.positional, deny.positional)) return false;
+  return [...deny.flags].every((f) => cmd.flags.has(f));
 }
 
 /**
@@ -221,7 +238,7 @@ export function checkCommandAllowed(command: string, denyCommands: string[]): { 
   const words = commandWords(trimmed);
   for (const entry of denyCommands) {
     const needle = commandWords(entry.trim());
-    if (containsSequence(words, needle) || containsSequence(canonical(words), canonical(needle))) {
+    if (matchesDeny(words, needle)) {
       return { allowed: false, reason: `Command matches denied pattern "${entry.trim()}".` };
     }
   }
