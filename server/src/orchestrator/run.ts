@@ -122,10 +122,11 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
 
   /** The accepted carry-along card ships in the same PR, so it follows the main card into review. */
   function followBundledCard(id: string | null | undefined, productSlug: string, runId: string, prUrl?: string | null): void {
+    if (!prUrl) return;
     const bundled = id ? store.getCard(id) : null;
     if (!bundled || bundled.productSlug !== productSlug || !["intake", "ready"].includes(bundled.column) ||
         store.getActiveRunForCard(bundled.id)) return;
-    store.updateCard(bundled.id, { column: "in_review", ...(prUrl ? { prUrl } : {}) });
+    store.updateCard(bundled.id, { column: "in_review", prUrl });
     store.recordActivity({
       productSlug, cardId: bundled.id, cardTitle: bundled.title, kind: "column_change",
       summary: `Moved to in_review: bundled into factory run ${runId}`,
