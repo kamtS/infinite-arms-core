@@ -27,6 +27,37 @@ function run(input: Partial<Run> = {}): Run {
 }
 
 describe("SQLite store", () => {
+  it("persists worker identity and revocation across restarts", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-workers-"));
+    const file = join(directory, "store.sqlite");
+    try {
+      const first = createStore(file);
+      const worker = {
+        id: "worker-1", name: "Mallory", capabilities: { protocol: 1 },
+        enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+      };
+      first.createWorkerEnrolment("enrol-hash", "9999-01-01T00:00:00Z");
+      expect(first.enrolWorker("enrol-hash", worker, "a".repeat(64))).toBe(true);
+      expect(first.enrolWorker("enrol-hash", worker, "b".repeat(64))).toBe(false);
+      first.heartbeatWorker(worker.id, { protocol: 1, ready: true });
+      first.close();
+
+      const second = createStore(file);
+      expect(second.listWorkers()).toMatchObject([{ id: worker.id, lastHeartbeatAt: expect.any(String) }]);
+      expect(second.getWorkerByTokenHash("a".repeat(64))?.id).toBe(worker.id);
+      expect(second.revokeWorker(worker.id)).toBe(true);
+      expect(second.getWorkerByTokenHash("a".repeat(64))).toBeNull();
+      expect(second.heartbeatWorker(worker.id, worker.capabilities)).toBeNull();
+      second.close();
+
+      const third = createStore(file);
+      expect(third.listWorkers()[0]?.revokedAt).toEqual(expect.any(String));
+      third.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("upgrades v1 once, preserving history while retiring unbound approvals", () => {
     const directory = mkdtempSync(join(tmpdir(), "factory-migrate-"));
     const file = join(directory, "old.sqlite");

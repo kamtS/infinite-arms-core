@@ -16,6 +16,7 @@ import { isLoopbackHostHeader, requireBearer, type RemoteAccess } from "./loopba
 import { runRoutes } from "./runs.js";
 import { supportRoutes, type SupportIntakeOptions } from "./support.js";
 import { bodyFields, invalidBody, oneOf, text, validateManifest, validateRoute } from "./validation.js";
+import { workerRoutes } from "./workers.js";
 
 interface HttpDependencies {
   store: FactoryStore;
@@ -39,6 +40,8 @@ interface HttpDependencies {
   trustProxy?: number | string;
   /** Host-verified support identity and intake limits for embedded deployments. */
   supportIntake?: SupportIntakeOptions;
+  /** Remote worker identity endpoints are opt-in; local runs remain the default. */
+  workersEnabled?: boolean;
 }
 
 function boardIdFor(name: string, manifest: FactoryManifest): string {
@@ -68,7 +71,7 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export function createHttp({
   store, github, orchestrator, digest, providers, configsDir = "configs", webDist = "web/dist",
-  serveUi = true, remote = null, boardAdapterFor, trustProxy, supportIntake
+  serveUi = true, remote = null, boardAdapterFor, trustProxy, supportIntake, workersEnabled = false
 }: HttpDependencies) {
   const app = express();
   const api = express.Router();
@@ -98,8 +101,11 @@ export function createHttp({
     }
     next();
   });
+  const workers = workersEnabled ? workerRoutes(store) : null;
+  if (workers) api.use("/worker/v1", express.json({ limit: "256kb" }), workers.worker);
   if (remote) api.use(requireBearer(remote));
   api.use(express.json({ limit: "256kb" }));
+  if (workers) api.use("/workers", workers.admin);
 
   const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
   const board = (slug: string, id: string) => store.getBoard(slug, id) ?? notFound("Board");
