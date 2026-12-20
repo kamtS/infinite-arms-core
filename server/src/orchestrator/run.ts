@@ -121,22 +121,33 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
   }
 
   /** The accepted carry-along card ships in the same PR, so it follows the main card into review. */
-  function followBundledCard(id: string | null | undefined, productSlug: string, runId: string, prUrl?: string | null): void {
-    if (!prUrl) return;
+  function followBundledCard(id: string | null | undefined, productSlug: string, runId: string, prUrl?: string | null): Card | null {
+    if (!prUrl) return null;
     const bundled = id ? store.getCard(id) : null;
     if (!bundled || bundled.productSlug !== productSlug || !["intake", "ready"].includes(bundled.column) ||
-        store.getActiveRunForCard(bundled.id)) return;
-    store.updateCard(bundled.id, { column: "in_review", prUrl });
+        store.getActiveRunForCard(bundled.id)) return null;
+    const moved = store.updateCard(bundled.id, { column: "in_review", prUrl }) ?? null;
     store.recordActivity({
       productSlug, cardId: bundled.id, cardTitle: bundled.title, kind: "column_change",
       summary: `Moved to in_review: bundled into factory run ${runId}`,
       fromColumn: bundled.column, toColumn: "in_review"
     });
+    return moved;
+  }
+
+  async function syncBundledLabels(state: RunState, bundled: Card): Promise<void> {
+    try {
+      const labelSync = await github.syncCardLabels(state.manifest, bundled);
+      store.updateCard(bundled.id, { labelSync });
+    } catch (err) {
+      log(state.run.id, "factory", `Bundled card label sync skipped: ${(err as Error).message}\n`, "stderr");
+    }
   }
 
   function finish(state: RunState, status: "planned" | "blocked" | "failed" | "pr_ready", reason?: string): void {
     const error = reason ? sanitizeOutput(reason) : null;
     const { card, run, verdict, prUrl } = state;
+    let bundledMoved: Card | null = null;
     const finished = store.transaction(() => {
       // Recovery in another process may already have finalised a silent run.
       if (store.getActiveRunForCard(card.id)?.id !== run.id) return false;
@@ -151,7 +162,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
         ...(status === "pr_ready" ? { planApproval: "none", planRunId: null } : {}),
         ...(prUrl ? { prUrl } : {})
       });
-      if (status === "pr_ready") followBundledCard(card.bundleCardId, card.productSlug, run.id, prUrl);
+      if (status === "pr_ready") bundledMoved = followBundledCard(card.bundleCardId, card.productSlug, run.id, prUrl);
       store.recordActivity({
         productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "run_finished",
         summary: error ? `${run.mode} run ${status}: ${error}` : `${run.mode} run ${status}`,
@@ -160,6 +171,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
       return true;
     });
     if (!finished) return;
+    if (bundledMoved) void syncBundledLabels(state, bundledMoved);
     if (status === "planned" || status === "pr_ready" || status === "blocked") {
       const message = status === "planned" ? "Plan Card ready for approval."
         : status === "blocked" ? error : prUrl ? `Draft PR ready: ${prUrl}` : "PR preview ready.";

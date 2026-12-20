@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Card, FactoryManifest } from "@infinite-arms/shared";
 import type { ProviderExecutionResult, ProviderRegistry, ProviderRunContext } from "../../server/src/contracts.js";
 import { checkCommandAllowed, evaluatePaths, globMatch } from "../../server/src/orchestrator/protect.js";
@@ -548,7 +548,7 @@ console.log('https://github.com/acme-org/acme-storefront/pull/123');
       },
       reviewer: () => "VERDICT: PASS"
     });
-    const { orchestrator, store } = setup({ manifest, mode: "live", providers, ghBin, card: { paths: ["src/feature.ts"] } });
+    const { orchestrator, store, github } = setup({ manifest, mode: "live", providers, ghBin, card: { paths: ["src/feature.ts"] } });
     store.createCard({ ...makeCard({ id: "card_2", title: "Fix related detail", paths: ["src/feature.ts"] }) });
     for (const id of ["card_1", "card_2"]) {
       const plan = await orchestrator.startRun(id, { mode: "plan" });
@@ -560,6 +560,7 @@ console.log('https://github.com/acme-org/acme-storefront/pull/123');
     expect(done).toMatchObject({ status: "pr_ready", prUrl: "https://github.com/acme-org/acme-storefront/pull/123" });
     expect(git("--git-dir", remote, "show-ref", "--heads")).toBe(`${done.headSha} refs/heads/${done.branch}`);
     expect(store.getCard("card_2")).toMatchObject({ column: "in_review", prUrl: done.prUrl });
+    await vi.waitFor(() => expect(github.syncedCards).toContainEqual({ id: "card_2", column: "in_review" }));
   });
 
   it("blocks when the builder touches a protected path", async () => {
