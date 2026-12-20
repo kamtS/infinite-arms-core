@@ -73,6 +73,31 @@ describe("protect.ts", () => {
     expect(checkCommandAllowed("rm build/out.txt", deny).allowed).toBe(true);
     expect(checkCommandAllowed("git -C . status", deny).allowed).toBe(true);
   });
+
+  it("matches denied positional words in order across intervening arguments", () => {
+    const deny = ["example-cli release publish"];
+    const result = checkCommandAllowed("example-cli release --workspace sample publish", deny);
+    expect(result.allowed).toBe(false);
+    expect(result.reason).toContain("denied pattern");
+    expect(checkCommandAllowed("example-cli release --workspace sample preview", deny).allowed).toBe(true);
+  });
+
+  it.each([
+    'node --eval "42"',
+    'node --require ./setup.js -p 42',
+    'python3 -W default -c "pass"',
+    '/bin/bash -lc "true"'
+  ])("rejects inline code in %s", (command) => {
+    expect(checkCommandAllowed(command, [])).toEqual({
+      allowed: false,
+      reason: "Command uses an inline interpreter flag. Specify a script file instead."
+    });
+  });
+
+  it.each(["node --test", "node ./verify.js --example", "python3 -m pytest", "bash ./check.sh"])(
+    "permits normal verification with %s",
+    (command) => expect(checkCommandAllowed(command, [])).toEqual({ allowed: true })
+  );
 });
 
 describe("verdict.ts", () => {

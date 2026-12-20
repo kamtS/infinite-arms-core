@@ -183,7 +183,7 @@ function commandWords(command: string): string[] {
 }
 
 const LONG_FLAG_ALIASES: Record<string, string> = { "--recursive": "r", "--force": "f" };
-const GIT_VALUE_OPTIONS = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+const GIT_VALUE_OPTIONS = new Set(["-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
 
 interface SplitCommand {
   positional: string[];
@@ -223,14 +223,45 @@ function matchesDeny(words: string[], needle: string[]): boolean {
   if (containsSequence(words, needle)) return true;
   const cmd = splitCommand(words);
   const deny = splitCommand(needle);
-  if (!containsSequence(cmd.positional, deny.positional)) return false;
-  return [...deny.flags].every((f) => cmd.flags.has(f));
+  if (!deny.positional.length || ![...deny.flags].every((flag) => cmd.flags.has(flag))) return false;
+  let matched = 0;
+  for (const word of cmd.positional) {
+    if (word === deny.positional[matched] && ++matched === deny.positional.length) return true;
+  }
+  return false;
+}
+
+const INLINE_INTERPRETER_FLAGS = [
+  { binary: /^(?:sh|bash|dash|ash|zsh|ksh|fish)$/, inline: /^(?:-[a-z]*c|--command(?:=|$))/, takesValue: /^[+-][oO]$/ },
+  { binary: /^(?:python(?:\d+(?:\.\d+)?)?|pypy\d?)$/, inline: /^-[a-z]*c/, takesValue: /^-[WX]$/ },
+  {
+    binary: /^(?:node|nodejs|bun)$/,
+    inline: /^(?:-[a-z]*[ep]|--(?:eval|print)(?:=|$))/,
+    takesValue: /^(?:-r|-C|--(?:require|import|conditions|loader|experimental-loader))$/
+  },
+  { binary: /^(?:ruby|perl)$/, inline: /^-[a-z]*e/, takesValue: /^-[Ir]$/ },
+  { binary: /^php$/, inline: /^-[a-z]*r/, takesValue: /^-[cdz]$/ }
+];
+
+function usesInlineInterpreter(tokens: string[]): boolean {
+  for (const [i, token] of tokens.entries()) {
+    const binary = path.posix.basename(token).toLowerCase();
+    const interpreter = INLINE_INTERPRETER_FLAGS.find((entry) => entry.binary.test(binary));
+    if (!interpreter) continue;
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const arg = tokens[j]!;
+      if (interpreter.inline.test(arg)) return true;
+      if (interpreter.takesValue.test(arg)) j += 1;
+      else if (arg === "--" || !arg.startsWith("-")) break;
+    }
+  }
+  return false;
 }
 
 /**
- * A command is denied when any deny entry's words appear contiguously in it
- * (so `npx firebase deploy --only hosting` is caught by `firebase deploy`),
- * or when it relies on shell syntax.
+ * Reject denied words in order even when other arguments occur between them.
+ * Verification profiles can run scripts by path. Inline interpreter code and
+ * shell syntax are refused.
  */
 export function checkCommandAllowed(command: string, denyCommands: string[]): { allowed: boolean; reason?: string } {
   const trimmed = command.trim();
@@ -244,6 +275,9 @@ export function checkCommandAllowed(command: string, denyCommands: string[]): { 
   }
   if (SHELL_SYNTAX.test(trimmed)) {
     return { allowed: false, reason: "Command uses shell syntax (pipes, redirects, chaining or substitution), which the factory never runs." };
+  }
+  if (usesInlineInterpreter(tokenizeCommand(trimmed))) {
+    return { allowed: false, reason: "Command uses an inline interpreter flag. Specify a script file instead." };
   }
   return { allowed: true };
 }

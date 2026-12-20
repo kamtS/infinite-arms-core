@@ -157,7 +157,11 @@ describe("Infinite Arms digest", () => {
       items: [
         { text: "bad", url: "javascript:alert(1)" },
         { text: "data", url: "data:text/html,x" },
-        { text: "ok", url: "https://github.com/o/r/pull/1" }
+        { text: "relative", url: "//example.test/path" },
+        { text: "missing separators", url: "https:example.test/path" },
+        { text: "invalid host", url: "https://[invalid]" },
+        { text: "ok", url: "HTTPS://github.com/o/r/pull/1" },
+        { text: "local", url: "http://example.test/check(a)?one=1&two=2" }
       ]
     }];
     const { html, markdown } = renderTemplate("S", "W", sections);
@@ -165,5 +169,9 @@ describe("Infinite Arms digest", () => {
     expect(markdown).not.toContain("data:text");
     expect(html).toContain('href="https://github.com/o/r/pull/1"');
     expect(markdown).toContain("(https://github.com/o/r/pull/1)");
+    expect(html).toContain('href="http://example.test/check(a)?one=1&amp;two=2"');
+    expect(markdown).toContain("(http://example.test/check\\(a\\)?one=1&two=2)");
+    expect(html.match(/<a href=/g)).toHaveLength(2);
+    expect(markdown.match(/\[Pull request\]/g)).toHaveLength(2);
   });
 });

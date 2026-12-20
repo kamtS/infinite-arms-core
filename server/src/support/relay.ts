@@ -5,6 +5,7 @@ import {
   type SupportTicketKind,
   type SupportTicketSubmission
 } from "@infinite-arms/shared";
+import { createSupportRateLimiter } from "./rate-limit.js";
 import { detectLowSignal, scoreEffort, scoreImpact } from "./triage.js";
 
 export interface SupportRelayOptions {
@@ -99,7 +100,7 @@ function parseSubmission(raw: unknown): SupportTicketSubmission | string {
     : undefined;
   const reporter = repRaw
     ? {
-        id: typeof repRaw.id === "string" ? repRaw.id.slice(0, 80) : null,
+        id: null,
         name: typeof repRaw.name === "string" ? repRaw.name.slice(0, 80) : null,
         org: typeof repRaw.org === "string" ? repRaw.org.slice(0, 80) : null
       }
@@ -108,59 +109,44 @@ function parseSubmission(raw: unknown): SupportTicketSubmission | string {
   return { kind: kind as SupportTicketKind, title, currentState, expectedOutcome, steps, context, reporter, honeypot };
 }
 
+async function readBody(request: Request, maxBytes: number): Promise<string | null> {
+  if (Number(request.headers.get("content-length")) > maxBytes) {
+    void request.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!request.body) return "";
+
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let body = "";
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return body + decoder.decode();
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        return null;
+      }
+      body += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Reusable Fetch-compatible support relay for Next.js App Router, Cloudflare
  * Workers, Deno, Bun, or Node/Express wrappers. Keeps the GitHub token strictly
  * server-side and off the browser.
  */
 export function createSupportRelayHandler(options: SupportRelayOptions): (request: Request) => Promise<Response> {
-  const rateLimitMax = options.rateLimitMax ?? 8;
-  const rateLimitWindowMs = options.rateLimitWindowMs ?? 15 * 60_000;
+  const allowClient = createSupportRateLimiter(options.rateLimitMax ?? 8, options.rateLimitWindowMs ?? 15 * 60_000);
   const fetchImpl = options.fetchImpl ?? fetch;
   const maxBodyBytes = options.maxBodyBytes ?? 32 * 1024;
-  const hits = new Map<string, number[]>();
-  let lastSweep = 0;
-
-  function sweep(now: number): void {
-    if (now - lastSweep < rateLimitWindowMs) return;
-    lastSweep = now;
-    const cutoff = now - rateLimitWindowMs;
-    for (const [key, stamps] of hits) {
-      if (!stamps.some((ts) => ts > cutoff)) hits.delete(key);
-    }
-  }
-
-  async function readBody(request: Request): Promise<string | null> {
-    const declared = Number(request.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > maxBodyBytes) return null;
-    if (!request.body) return "";
-    const reader = request.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBodyBytes) {
-        await reader.cancel().catch(() => undefined);
-        return null;
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  }
-
-  function allowClient(key: string, now: number): boolean {
-    sweep(now);
-    const cutoff = now - rateLimitWindowMs;
-    const recent = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (recent.length >= rateLimitMax) {
-      hits.set(key, recent);
-      return false;
-    }
-    recent.push(now);
-    hits.set(key, recent);
-    return true;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw new RangeError("Invalid support request body limit.");
   }
 
   return async function handleSupportRelay(request: Request): Promise<Response> {
@@ -182,37 +168,35 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
       return jsonResponse({ error: "Origin not allowed." }, 403);
     }
 
-    const rawBody = await readBody(request);
-    if (rawBody === null) {
-      return jsonResponse({ error: "Request body too large." }, 413, cors);
+    if (options.requireIdentity && !options.resolveReporter) {
+      return jsonResponse({ error: "Sign in to submit a support ticket." }, 401, cors);
     }
+
     let parsedJson: unknown;
     try {
+      const rawBody = await readBody(request, maxBodyBytes);
+      if (rawBody === null) {
+        return jsonResponse({ error: "Request body too large." }, 413, cors);
+      }
       parsedJson = JSON.parse(rawBody);
     } catch {
       return jsonResponse({ error: "Invalid JSON payload." }, 400, cors);
     }
 
+    const verifiedReporter = await options.resolveReporter?.(request);
+    const reporterId = verifiedReporter?.id?.trim();
+    const networkKey = reporterId ? undefined : (await options.resolveClientKey?.(request))?.trim();
+    const clientKey = reporterId ? `reporter:${reporterId}` : networkKey ? `client:${networkKey}` : "anonymous";
+    if (!allowClient(clientKey)) {
+      return jsonResponse({ error: "Too many support requests. Please wait a few minutes and try again." }, 429, cors);
+    }
+    if (options.requireIdentity && !reporterId && !verifiedReporter?.name?.trim()) {
+      return jsonResponse({ error: "Sign in to submit a support ticket." }, 401, cors);
+    }
+
     const submission = parseSubmission(parsedJson);
     if (typeof submission === "string") {
       return jsonResponse({ error: submission }, 400, cors);
-    }
-
-    // Only a host-resolved identity is trusted; the body's reporter is unverified display data.
-    const verifiedReporter = options.resolveReporter ? await options.resolveReporter(request) : undefined;
-    if (options.requireIdentity && !verifiedReporter?.id && !verifiedReporter?.name) {
-      return jsonResponse({ error: "Sign in to submit a support ticket." }, 401, cors);
-    }
-    const resolvedReporter = options.resolveReporter ? verifiedReporter : submission.reporter;
-
-    const networkKey = options.resolveClientKey ? await options.resolveClientKey(request) : undefined;
-    const clientKey = verifiedReporter?.id
-      ? `reporter:${verifiedReporter.id}`
-      : networkKey?.trim()
-        ? `client:${networkKey.trim()}`
-        : "anonymous";
-    if (!allowClient(clientKey, Date.now())) {
-      return jsonResponse({ error: "Too many support requests. Please wait a few minutes and try again." }, 429, cors);
     }
 
     // Silently accept honeypot triggers so bots do not retry.
@@ -224,7 +208,7 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
 
     const fullTicket: SupportTicketSubmission = {
       ...submission,
-      reporter: resolvedReporter
+      reporter: options.resolveReporter ? verifiedReporter : submission.reporter
     };
     const scoringText = `${fullTicket.title}\n${fullTicket.currentState}\n${fullTicket.expectedOutcome ?? ""}`;
     const impact = scoreImpact(scoringText, fullTicket.kind, 1);
