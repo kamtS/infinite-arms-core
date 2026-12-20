@@ -232,9 +232,10 @@ export function cardRoutes(
     bodyFields(req.body, []);
     const created = store.transaction(() => {
       const parent = card(req.params.cardId);
-      const plan = orchestrator.pendingPlanForCard?.(parent) ?? null;
-      if (!plan || parsePlanSize(plan) !== "L") {
-        throw new FactoryHttpError(409, "split_not_needed", "Only a card with a Size L Plan Card can be split.");
+      const { manifest } = product(parent.productSlug);
+      const plan = (orchestrator.splittablePlanForCard ?? orchestrator.pendingPlanForCard)?.(parent) ?? null;
+      if (!plan || !planBlocksWork(plan, manifest.rules)) {
+        throw new FactoryHttpError(409, "split_not_needed", "Only a card whose Plan Card is too large can be split.");
       }
       const children = parseSuggestedSplit(plan);
       if (!children.length) {

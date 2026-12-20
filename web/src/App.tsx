@@ -376,6 +376,7 @@ export function App() {
           demo={demo}
           checkoutExists={productDetail?.checkoutExists ?? false}
           requirePlanApproval={productDetail?.manifest.rules.requirePlanApproval ?? true}
+          maxPlanSize={productDetail?.manifest.rules.maxPlanSize}
           providers={providers}
           onClose={() => setOpenCardId(null)}
           onCard={handleCardUpdated}

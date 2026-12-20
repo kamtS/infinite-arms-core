@@ -504,6 +504,17 @@ setTimeout(() => {
     await client.post(`/api/cards/${id}/split`).send({}).expect(409).expect(({ body }) => expect(body.code).toBe("already_split"));
   });
 
+  it("splits a blocked too-large plan and refuses one that fits", async () => {
+    let plan = "## Plain-English Summary\n\nSize: L\n\n## Suggested split\n- One | Size: S | Paths: a/** | Check: ok\n";
+    client = request(makeApp({ orchestrator: { ...fakeOrchestrator(), splittablePlanForCard: () => plan } }));
+    const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "split-blocked").send(createBody).expect(201);
+    const id = created.body.card.id;
+    plan = plan.replace("Size: L", "Size: M");
+    await client.post(`/api/cards/${id}/split`).send({}).expect(409).expect(({ body }) => expect(body.code).toBe("split_not_needed"));
+    plan = plan.replace("Size: M", "Size: L");
+    await client.post(`/api/cards/${id}/split`).send({}).expect(201);
+  });
+
   it("guards the exact plan reviewed and validates scope inside the approval write", async () => {
     const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "scoped").send(createBody).expect(201);
     const path = `/api/cards/${created.body.card.id}`;

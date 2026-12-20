@@ -53,6 +53,17 @@ describe("plan identity and run ownership (SQLite)", () => {
     expect(calls).toEqual([]);
   });
 
+  it("offers a too-large plan for splitting even though its run halts as blocked", async () => {
+    const { id, store, orchestrator, providers } = fixture();
+    const large = "## Plain-English Summary\n\nSize: L\n\n## Suggested split\n- One | Size: S | Paths: a/** | Check: ok\n";
+    providers.run = async (ctx) => ({ ok: true, output: large, exitCode: 0, provider: ctx.provider, model: null, authMode: "demo" });
+    const started = await orchestrator.startRun(id, { mode: "plan" });
+    expect(await orchestrator.waitForRun(started.id)).toMatchObject({ status: "blocked" });
+    const card = store.getCard(id)!;
+    expect(orchestrator.pendingPlanForCard!(card)).toBeNull();
+    expect(orchestrator.splittablePlanForCard!(card)).toContain("## Suggested split");
+  });
+
   it.each(["missing", "modified"])("rejects a %s approved plan without falling back to an older artifact", async kind => {
     const { id, store, run, orchestrator, calls, runsDir } = fixture();
     await run("plan");
