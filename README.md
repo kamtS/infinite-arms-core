@@ -111,6 +111,8 @@ Infinite Arms Core runs locally on a workstation, inside Docker Compose (bound t
 
 See **[docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)** for step-by-step deployment guides and Resend digest configuration.
 
+Planned opt-in remote workers are specified in **[docs/WORKER_CONTRACT.md](docs/WORKER_CONTRACT.md)** (draft; not implemented).
+
 ## Security, Contributing & License
 
 - **Security & Threat Model:** See [SECURITY.md](SECURITY.md) for our threat model, approver allowlists, token isolation, loopback/remote auth rules, and vulnerability disclosure process.
