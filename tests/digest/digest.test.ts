@@ -2,6 +2,7 @@ import { buildDefaultManifest, type Run } from "@infinite-arms/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "../../server/src/store/db.js";
 import { createDigest } from "../../server/src/digest/render.js";
+import { renderTemplate } from "../../server/src/digest/template.js";
 import { selectTransport } from "../../server/src/digest/transport.js";
 
 const manifest = buildDefaultManifest({
@@ -148,5 +149,21 @@ describe("Infinite Arms digest", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("only links http(s) URLs in digest output", () => {
+    const sections = [{
+      heading: "Done", note: "n",
+      items: [
+        { text: "bad", url: "javascript:alert(1)" },
+        { text: "data", url: "data:text/html,x" },
+        { text: "ok", url: "https://github.com/o/r/pull/1" }
+      ]
+    }];
+    const { html, markdown } = renderTemplate("S", "W", sections);
+    expect(html).not.toContain("javascript:");
+    expect(markdown).not.toContain("data:text");
+    expect(html).toContain('href="https://github.com/o/r/pull/1"');
+    expect(markdown).toContain("(https://github.com/o/r/pull/1)");
   });
 });
