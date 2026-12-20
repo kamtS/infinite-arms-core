@@ -25,6 +25,8 @@ export interface SupportRelayOptions {
   maxBodyBytes?: number;
   /** Optional host-app identity resolver (for example reading a session cookie). */
   resolveReporter?: (request: Request) => Promise<SupportTicketSubmission["reporter"]> | SupportTicketSubmission["reporter"];
+  /** Optional host-verified client key for anonymous rate limiting. Never return an untrusted forwarding header. */
+  resolveClientKey?: (request: Request) => Promise<string | null | undefined> | string | null | undefined;
   /** Require a server-resolved reporter id/name before accepting tickets. Needs `resolveReporter`; client-supplied identity never counts. */
   requireIdentity?: boolean;
   /** Custom fetch implementation for testing. */
@@ -203,11 +205,12 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
     }
     const resolvedReporter = options.resolveReporter ? verifiedReporter : submission.reporter;
 
-    const clientKey =
-      verifiedReporter?.id ||
-      request.headers.get("cf-connecting-ip") ||
-      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-      "anonymous";
+    const networkKey = options.resolveClientKey ? await options.resolveClientKey(request) : undefined;
+    const clientKey = verifiedReporter?.id
+      ? `reporter:${verifiedReporter.id}`
+      : networkKey?.trim()
+        ? `client:${networkKey.trim()}`
+        : "anonymous";
     if (!allowClient(clientKey, Date.now())) {
       return jsonResponse({ error: "Too many support requests. Please wait a few minutes and try again." }, 429, cors);
     }

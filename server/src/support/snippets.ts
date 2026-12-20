@@ -51,6 +51,9 @@ const handler = createSupportRelayHandler({
   allowedOrigins: [process.env.NEXT_PUBLIC_APP_ORIGIN!],
   // Optional: attach your signed-in user so Infinite Arms groups reports cleanly.
   // resolveReporter: async (req) => ({ id: session.user.id, name: session.user.name, org: session.org }),
+  // For anonymous traffic, supply a client key verified by your hosting platform.
+  // Never use raw X-Forwarded-For or CF-Connecting-IP from an untrusted request.
+  // resolveClientKey: async (req) => trustedClientIp(req),
 });
 
 export const POST = handler;
@@ -65,12 +68,18 @@ const supportRelay = createSupportRelayHandler({
   sourceLabel: ${JSON.stringify(support.sourceLabel)},
   requireIdentity: ${String(support.requireIdentity)},
   allowedOrigins: [process.env.APP_ORIGIN!],
+  // This header is set by the bridge below, not copied from the browser.
+  resolveClientKey: (request) => request.headers.get("x-ia-verified-client-ip"),
 });
 
 app.post("/api/support", async (req, res) => {
   const webReq = new Request(\`\${req.protocol}://\${req.get("host")}\${req.originalUrl}\`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: req.get("origin") ?? "" },
+    headers: {
+      "content-type": "application/json",
+      origin: req.get("origin") ?? "",
+      "x-ia-verified-client-ip": req.ip ?? req.socket.remoteAddress ?? "",
+    },
     body: JSON.stringify(req.body),
   });
   const webRes = await supportRelay(webReq);
