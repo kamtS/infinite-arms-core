@@ -131,7 +131,7 @@ Ensure both `INFINITE_ARMS_ALLOW_REMOTE=1` and a strong `INFINITE_ARMS_API_TOKEN
 
 ### Experimental worker identity
 
-Set `INFINITE_ARMS_WORKERS_ENABLED=1` to enable worker enrolment and heartbeats. This is an identity foundation only: runs still execute locally, and no claim API is available yet. Keep the coordinator on the private network.
+Set `INFINITE_ARMS_WORKERS_ENABLED=1` to enable worker enrolment and heartbeats. Runs execute locally unless a run is started with `{ "remote": true }` (`POST /api/cards/:id/runs`), which queues it for an enrolled worker to claim and is rejected with `workers_disabled` when workers are off. The coordinator never falls back to running a remote run itself. The worker agent that executes claimed runs is not built yet. Keep the coordinator on the private network.
 
 An operator with the board API token creates a single-use 15-minute enrolment token with `POST /api/workers/enrolments`. The worker exchanges it at `POST /api/worker/v1/enrol` with its name and protocol 1 capabilities, then uses the returned worker token for `POST /api/worker/v1/heartbeat`. `GET /api/workers` lists workers without tokens; `POST /api/workers/:id/revoke` invalidates a worker token. Store each issued token in a local secret store; responses show tokens once, while the database stores only their hashes. The board API token cannot authenticate worker calls, and a worker token cannot authenticate board calls.
 

@@ -260,7 +260,7 @@ export function createHttp({
   }));
 
   api.use(cardRoutes(store, github, orchestrator, providers));
-  api.use(runRoutes(store, orchestrator));
+  api.use(runRoutes(store, orchestrator, workersEnabled));
   api.use(supportRoutes(store, github, persist, allowDemoRoute, supportIntake));
   api.use(() => notFound("Endpoint"));
   app.use("/api", api);

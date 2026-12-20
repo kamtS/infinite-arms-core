@@ -10,11 +10,11 @@ import { createPhases } from "./phases.js";
 import { planBlocksWork, planScopeBlockReason } from "./plan-scope.js";
 import { checkPrLimit, checkRoutes, needsSignoff, openRemotePrs, resolveCheckout } from "./preflight.js";
 import { reserveRun } from "./reservation.js";
-import { checkCancelled, Halt, type RunState } from "./state.js";
+import { checkCancelled, Halt, OrchestratorError, type RunState } from "./state.js";
 import { createWorktree, linkDependencies, removeWorktree } from "./worktree.js";
 
-export { OrchestratorError } from "./state.js";
 export { ARTIFACT_FILES } from "./artifacts.js";
+export { OrchestratorError };
 
 /** `<repo>/data/runs`, resolved from this file so it works from src (tsx) and dist alike. */
 const DEFAULT_RUNS_DIR = fileURLToPath(new URL("../../../data/runs", import.meta.url));
@@ -295,6 +295,12 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
       store, demo, staleAfterMs, runDirFor: artifacts.runDirFor, isLocal: id => active.has(id)
     }, cardId, options);
     const id = state.run.id;
+    if (options.remote) {
+      // Pinned to a worker by the claim API. The coordinator never executes it, and no local fallback happens.
+      if (!store.markRunRemote(id)) throw new OrchestratorError("Run could not be queued for a worker.", "remote_unavailable", 409);
+      emit(id, "phase", { status: "queued", message: "Waiting for a remote worker to claim this run." });
+      return store.getRun(id) ?? state.run;
+    }
     const ready = prepare(state);
     const done = ready.then(
       remote => execute(state, remote),

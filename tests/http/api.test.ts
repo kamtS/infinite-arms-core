@@ -221,6 +221,17 @@ describe("Infinite Arms API", () => {
     await remoteClient.post("/api/runs/cancel-leased/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(409);
   });
 
+  it("accepts remote run requests only when workers are enabled", async () => {
+    store.createCard({
+      id: "card-remote", productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Remote", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+    });
+    const off = await client.post("/api/cards/card-remote/runs").send({ remote: true }).expect(409);
+    expect(off.body).toMatchObject({ code: "workers_disabled" });
+    await client.post("/api/cards/card-remote/runs").send({ remote: "yes" }).expect(400);
+    await request(makeApp({ workersEnabled: true })).post("/api/cards/card-remote/runs").send({ remote: true }).expect(201);
+  });
+
   it("keeps worker endpoints disabled by default", async () => {
     await client.post("/api/workers/enrolments").send({}).expect(404);
     await client.post("/api/worker/v1/enrol").send({}).expect(404);
