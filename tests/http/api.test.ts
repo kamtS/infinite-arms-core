@@ -216,6 +216,9 @@ describe("Infinite Arms API", () => {
     await remoteClient.post("/api/worker/v1/runs/cancel-leased/progress").set(auth)
       .send({ leaseId, seq: 1, events: [] }).expect(200).expect((r) => expect(r.body.cancel).toBe(true));
     await remoteClient.post("/api/worker/v1/runs/cancel-leased/result").set(auth)
+      .send({ resultId: "late-success", leaseId, status: "pr_ready", verdict: "PASS", baseSha: "base" }).expect(409);
+    expect(store.getRun("cancel-leased")?.status).toBe("queued");
+    await remoteClient.post("/api/worker/v1/runs/cancel-leased/result").set(auth)
       .send({ resultId: "c1", leaseId, status: "failed", baseSha: "base", error: "cancelled" }).expect(200);
     expect(store.getRun("cancel-leased")).toMatchObject({ status: "failed", error: "cancelled" });
     await remoteClient.post("/api/runs/cancel-leased/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(409);

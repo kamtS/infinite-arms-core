@@ -110,14 +110,17 @@ describe("SQLite store", () => {
         id: "w", name: "w", enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null,
         capabilities: { products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 } }
       }, "a".repeat(64));
-      expect(store.claimRun("w", 3600)).not.toBeNull();
+      const lease = store.claimRun("w", 3600)!;
       expect(store.requestRunCancel("run-1")).toBe("requested");
       expect(store.listCancelRequests("w")).toEqual(["run-1"]);
       expect(store.expireLeases()).toBe(0);
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 31_000);
-      expect(store.expireLeases()).toBe(1);
+      expect(store.recordWorkerResult("w", "run-1", lease.leaseId, "too-late", {
+        status: "failed", verdict: null, headSha: null, baseSha: "base", error: "cancelled"
+      })).toBe("stale_result");
       expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "cancelled" });
+      expect(store.expireLeases()).toBe(0);
       expect(store.listCancelRequests("w")).toEqual([]);
     } finally {
       vi.useRealTimers();
