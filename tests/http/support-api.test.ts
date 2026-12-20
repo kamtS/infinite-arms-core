@@ -288,11 +288,17 @@ describe("support HTTP API & widget asset", () => {
       providers,
       orchestrator: fakeOrchestrator(),
       configsDir,
+      trustProxy: 1,
       supportIntake: {
-        resolveReporter: async (req) =>
-          req.params.slug === "acme" && req.get("cookie") === "sid=known-session"
-            ? { id: "verified-user", name: "Pat", org: null }
-            : null
+        rateLimitMax: 1,
+        resolveReporter: async (req) => {
+          if (req.params.slug !== "acme") return undefined;
+          const cookie = req.get("cookie");
+          if (cookie === "sid=known-session") return { id: "verified-user", name: "Pat", org: null };
+          if (cookie === "sid=second-session") return { id: "other-user", name: "Alex", org: null };
+          if (cookie === "sid=empty-session") return { id: " ", name: " ", org: "Example" };
+          return undefined;
+        }
       }
     });
     const submission = {
@@ -309,6 +315,19 @@ describe("support HTTP API & widget asset", () => {
     expect(verified.status).toBe(201);
     expect(verified.body.card.body).toContain("verified-user");
     expect(verified.body.card.body).not.toContain("spoofed-user");
+
+    const secondReporter = await request(app).post("/api/products/acme/support/tickets")
+      .set("Cookie", "sid=second-session").send(submission);
+    expect(secondReporter.status).toBe(201);
+
+    const repeated = await request(app).post("/api/products/acme/support/tickets")
+      .set("Cookie", "sid=known-session").set("X-Forwarded-For", "203.0.113.10")
+      .send({ ...submission, reporter: { id: "other-body-id" } });
+    expect(repeated.status).toBe(429);
+
+    const incomplete = await request(app).post("/api/products/acme/support/tickets")
+      .set("Cookie", "sid=empty-session").set("X-Forwarded-For", "203.0.113.11").send(submission);
+    expect(incomplete.status).toBe(401);
   });
 });
 

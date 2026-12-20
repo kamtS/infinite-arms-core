@@ -19,7 +19,10 @@ describe("support relay hardening", () => {
   it("rejects POST without Origin when allowedOrigins is set", async () => {
     const handler = createSupportRelayHandler({ repo: "o/r", githubToken: "t", allowedOrigins: ["https://app.test"], fetchImpl: makeFetch() as never });
     expect((await handler(post(ticket))).status).toBe(403);
-    expect((await handler(post(ticket, { origin: "https://app.test" }))).status).toBe(201);
+    expect((await handler(post(ticket, { origin: "https://other.test" }))).status).toBe(403);
+    const accepted = await handler(post(ticket, { origin: "https://app.test" }));
+    expect(accepted.status).toBe(201);
+    expect(accepted.headers.get("access-control-allow-origin")).toBe("https://app.test");
   });
 
   it("does not let a client-supplied reporter id satisfy requireIdentity", async () => {
@@ -57,10 +60,67 @@ describe("support relay hardening", () => {
     expect((await submitAs("client-a")).status).toBe(429);
   });
 
+  it("keys verified reporters independently of the host network key and body display data", async () => {
+    const sessions = new WeakMap<Request, string>();
+    const fetchImpl = vi.fn<typeof fetch>(makeFetch());
+    const handler = createSupportRelayHandler({
+      repo: "o/r", githubToken: "t", requireIdentity: true, rateLimitMax: 1, fetchImpl,
+      resolveClientKey: () => "shared-network",
+      resolveReporter: async (request) => {
+        const id = sessions.get(request);
+        return id ? { id, name: "Verified reporter", org: null } : undefined;
+      }
+    });
+    const submitAs = (client?: string, displayId = "body-reporter") => {
+      const request = post({ ...ticket, reporter: { id: displayId, name: "Display name" } });
+      if (client) sessions.set(request, client);
+      return handler(request);
+    };
+    expect((await submitAs()).status).toBe(401);
+    expect((await submitAs("verified-a")).status).toBe(201);
+    expect((await submitAs("verified-b")).status).toBe(201);
+    expect((await submitAs("verified-a", "other-body-reporter")).status).toBe(429);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(String(fetchImpl.mock.calls[0]?.[1]?.body)).toContain("verified-a");
+    expect(String(fetchImpl.mock.calls[0]?.[1]?.body)).not.toContain("body-reporter");
+  });
+
   it("rejects oversized bodies before parsing", async () => {
     const handler = createSupportRelayHandler({ repo: "o/r", githubToken: "t", maxBodyBytes: 256, fetchImpl: makeFetch() as never });
     const big = { ...ticket, currentState: "x".repeat(1000) };
     expect((await handler(post(big))).status).toBe(413);
+  });
+
+  it("caps streamed UTF-8 bytes regardless of the declared length", async () => {
+    const fetchImpl = makeFetch();
+    const payload = new TextEncoder().encode(JSON.stringify({ ...ticket, title: "Broken 😊 button" }));
+    const split = payload.indexOf(0xf0) + 1;
+    const streamRequest = (extraBytes: boolean, cancel: () => void) => {
+      let chunk = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunk++ === 0) controller.enqueue(payload.slice(0, split));
+          else if (chunk === 2) controller.enqueue(payload.slice(split));
+          else if (extraBytes) controller.enqueue(Uint8Array.of(32));
+          else controller.close();
+        },
+        cancel
+      });
+      return new Request("https://relay.test/support", {
+        method: "POST", body, duplex: "half", headers: { "content-length": String(payload.length) }
+      } as RequestInit);
+    };
+    const handler = createSupportRelayHandler({
+      repo: "o/r", githubToken: "t", maxBodyBytes: payload.length, fetchImpl
+    });
+    const canceled = vi.fn();
+    expect((await handler(streamRequest(true, canceled))).status).toBe(413);
+    expect(canceled).toHaveBeenCalledOnce();
+    expect((await handler(streamRequest(false, vi.fn()))).status).toBe(201);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      body: expect.stringContaining("Broken 😊 button")
+    }));
   });
 
   it("evicts expired rate-limit entries", async () => {

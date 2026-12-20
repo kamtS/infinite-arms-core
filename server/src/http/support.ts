@@ -9,6 +9,7 @@ import {
 } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway } from "../contracts.js";
 import { buildSupportSnippets, ingestSupportTicket } from "../support/index.js";
+import { createSupportRateLimiter } from "../support/rate-limit.js";
 import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
 import { bodyFields, invalidBody, oneOf, text, validateManifest } from "./validation.js";
 
@@ -74,24 +75,6 @@ export interface SupportIntakeOptions {
   rateLimitWindowMs?: number;
 }
 
-/** Per-client sliding window; expired keys are swept so the map stays bounded. */
-function createRateLimiter(max: number, windowMs: number) {
-  const hits = new Map<string, number[]>();
-  let lastSweep = 0;
-  return (key: string, now = Date.now()): boolean => {
-    const cutoff = now - windowMs;
-    if (now - lastSweep >= windowMs) {
-      lastSweep = now;
-      for (const [k, stamps] of hits) if (!stamps.some((ts) => ts > cutoff)) hits.delete(k);
-    }
-    const recent = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
-    const allowed = recent.length < max;
-    if (allowed) recent.push(now);
-    hits.set(key, recent);
-    return allowed;
-  };
-}
-
 export function supportRoutes(
   store: FactoryStore,
   github: GithubGateway,
@@ -100,7 +83,7 @@ export function supportRoutes(
   options: SupportIntakeOptions = {}
 ): Router {
   const api = Router();
-  const allowClient = createRateLimiter(options.rateLimitMax ?? 20, options.rateLimitWindowMs ?? 15 * 60_000);
+  const allowClient = createSupportRateLimiter(options.rateLimitMax ?? 20, options.rateLimitWindowMs ?? 15 * 60_000);
   const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
 
   api.patch("/products/:slug/support", (req, res) => {
@@ -124,13 +107,17 @@ export function supportRoutes(
       throw new FactoryHttpError(409, "support_disabled", "Support intake is disabled for this product.");
     }
     const verified = await options.resolveReporter?.(req);
-    if (!allowClient(`${slug}:${verified?.id || req.ip || req.socket.remoteAddress || "unknown"}`)) {
+    const reporterId = verified?.id?.trim();
+    const clientKey = reporterId
+      ? `reporter:${reporterId}`
+      : `client:${req.ip || req.socket.remoteAddress || "unknown"}`;
+    if (!allowClient(`${slug}:${clientKey}`)) {
       throw new FactoryHttpError(429, "rate_limited", "Too many support requests. Please wait a few minutes and try again.");
     }
-    const parsed = parseSupportSubmission(req.body);
-    if (manifest.support.requireIdentity && !verified?.id && !verified?.name) {
+    if (manifest.support.requireIdentity && !reporterId && !verified?.name?.trim()) {
       throw new FactoryHttpError(401, "reporter_required", "Reporter identity is required for this product.");
     }
+    const parsed = parseSupportSubmission(req.body);
     // The body's reporter is unverified display data: keep name/org, drop the client-chosen id.
     const ticket: SupportTicketSubmission = {
       ...parsed,

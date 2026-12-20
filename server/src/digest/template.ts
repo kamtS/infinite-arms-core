@@ -20,10 +20,10 @@ function escapeHtml(value: string): string {
 
 /** Only http(s) links are rendered; anything else (javascript:, data:, ...) is dropped. */
 function safeUrl(value: string | undefined): string | undefined {
-  if (!value) return undefined;
+  if (!value || !/^https?:\/\//i.test(value)) return undefined;
   try {
-    const { protocol } = new URL(value);
-    return protocol === "https:" || protocol === "http:" ? value : undefined;
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined;
   } catch {
     return undefined;
   }
@@ -37,7 +37,7 @@ export function renderTemplate(subject: string, window: string, sections: Digest
   const markdown = [`# ${escapeMarkdown(subject)}`, window, ...sections.map(({ heading, note, items }) =>
     `## ${escapeMarkdown(heading)}\n\n${escapeMarkdown(note)}\n\n${items.length ? items.map(({ text, url: rawUrl }) => {
       const url = safeUrl(rawUrl);
-      return `- ${escapeMarkdown(text)}${url ? ` · [Pull request](${url})` : ""}`;
+      return `- ${escapeMarkdown(text)}${url ? ` · [Pull request](${url.replace(/[()]/g, "\\$&")})` : ""}`;
     }).join("\n") : "Nothing here."}`
   ), "---", DIGEST_FOOTER].join("\n\n") + "\n";
 
