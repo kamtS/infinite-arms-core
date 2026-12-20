@@ -518,6 +518,61 @@ setTimeout(() => {
     await client.post(`/api/cards/${id}/split`).send({}).expect(201);
   });
 
+  describe("size exception", () => {
+    const large = "## Plain-English Summary\n\nSize: L\n\n---\n";
+    const setup = async (key: string) => {
+      let current: { runId: string; markdown: string } | null = { runId: "run", markdown: large };
+      client = request(makeApp({ orchestrator: {
+        ...fakeOrchestrator(), sizeExceptionPlanForCard: () => current, isPlanCurrent: () => true,
+        pendingPlanForCard: () => current?.markdown ?? null
+      } }));
+      const created = await client.post("/api/products/work/cards").set("Idempotency-Key", key).send(createBody).expect(201);
+      const id = created.body.card.id as string;
+      await client.post(`/api/cards/${id}/runs`).send({ mode: "plan" }).expect(201);
+      store.updateRun("run", { status: "blocked" });
+      return { id, set: (next: typeof current) => { current = next; } };
+    };
+    const grant = (id: string, body: object = { planRunId: "run", grantedBy: "Dan" }) =>
+      client.post(`/api/cards/${id}/size-exception`).send(body);
+
+    it("records who, when and which plan revision, and audits it", async () => {
+      const { id } = await setup("sx-1");
+      const res = await grant(id).expect(200);
+      expect(res.body.card).toMatchObject({ planApproval: "pending", planRunId: "run" });
+      expect(res.body.card.sizeException).toMatchObject({ planRunId: "run", grantedBy: "Dan", grantedAt: expect.any(String) });
+      expect(store.listActivity("work", "1970-01-01T00:00:00Z")).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: "size_exception_granted", cardId: id })])
+      );
+    });
+
+    it("rejects a stale plan, bad input and a plan within the cap", async () => {
+      const { id, set } = await setup("sx-2");
+      await grant(id, { planRunId: "old", grantedBy: "Dan" }).expect(409).expect(({ body }) => expect(body.code).toBe("plan_changed"));
+      await grant(id, { planRunId: "run", grantedBy: "Dan", extra: 1 }).expect(400);
+      await grant(id, { planRunId: "run", grantedBy: " " }).expect(400);
+      set({ runId: "run", markdown: large.replace("Size: L", "Size: M") });
+      await grant(id).expect(409).expect(({ body }) => expect(body.code).toBe("size_exception_not_needed"));
+    });
+
+    it("clears when card scope changes and can be withdrawn", async () => {
+      const { id } = await setup("sx-3");
+      await grant(id).expect(200);
+      const edited = await client.patch(`/api/cards/${id}`).send({ title: "Changed scope" }).expect(200);
+      expect(edited.body.card).toMatchObject({ sizeException: null, planApproval: "none", planRunId: null });
+      await client.delete(`/api/cards/${id}/size-exception`).expect(409).expect(({ body }) => expect(body.code).toBe("size_exception_missing"));
+      await grant(id).expect(200);
+      const withdrawn = await client.delete(`/api/cards/${id}/size-exception`).expect(200);
+      expect(withdrawn.body.card).toMatchObject({ sizeException: null, planApproval: "none" });
+    });
+
+    it("approves a covered plan only through the normal approval path", async () => {
+      const { id } = await setup("sx-4");
+      await grant(id).expect(200);
+      await client.patch(`/api/cards/${id}`).send({ planApproval: "approved" }).expect(200)
+        .expect(({ body }) => expect(body.card.planApproval).toBe("approved"));
+    });
+  });
+
   it("guards the exact plan reviewed and validates scope inside the approval write", async () => {
     const created = await client.post("/api/products/work/cards").set("Idempotency-Key", "scoped").send(createBody).expect(201);
     const path = `/api/cards/${created.body.card.id}`;

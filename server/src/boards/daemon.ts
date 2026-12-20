@@ -142,7 +142,7 @@ export async function runDaemonTick(deps: DaemonDeps): Promise<DaemonTickSummary
       if (manifest.rules.requirePlanApproval && orchestrator.isPlanCurrent && !orchestrator.isPlanCurrent(current)) return false;
       if (manifest.rules.requirePlanApproval && orchestrator.pendingPlanForCard) {
         const plan = orchestrator.pendingPlanForCard(current);
-        if (plan && planBlocksWork(plan, manifest.rules)) return false;
+        if (plan && planBlocksWork(plan, manifest.rules, current)) return false;
       }
       if (current.planApproval !== "approved") {
         if (!store.updateCard(card.id, { planApproval: "approved" })) return false;

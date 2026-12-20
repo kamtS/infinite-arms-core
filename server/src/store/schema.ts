@@ -167,3 +167,9 @@ export const workerCancelMigration = `
 ALTER TABLE runs ADD COLUMN cancel_requested_at TEXT;
 PRAGMA user_version = 8;
 `;
+
+// Version 9 records an explicit size exception: who allowed one oversized plan revision, when, and which plan run it covers.
+export const sizeExceptionMigration = `
+ALTER TABLE cards ADD COLUMN size_exception_json TEXT;
+PRAGMA user_version = 9;
+`;

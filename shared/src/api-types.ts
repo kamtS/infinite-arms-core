@@ -115,6 +115,12 @@ export interface UpdateCardRequest {
   bundleCardId?: string | null;
 }
 
+/** Allow one oversized saved plan revision to proceed. `planRunId` must be the revision the person reviewed. */
+export interface GrantSizeExceptionRequest {
+  planRunId: string;
+  grantedBy: string;
+}
+
 export interface CardDetailResponse {
   card: Card;
   runs: Run[];

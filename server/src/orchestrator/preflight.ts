@@ -21,7 +21,7 @@ export function checkRoutes(state: RunState, providers: ProviderRegistry): void 
   if (run.mode === "build" && rules.requirePlanApproval && card.planApproval !== "approved") {
     throw new Halt("blocked", "Plan approval required: approve this card's Plan Card before starting a build.");
   }
-  if (run.mode !== "plan" && state.plan && planBlocksWork(state.plan, rules)) {
+  if (run.mode !== "plan" && state.plan && planBlocksWork(state.plan, rules, card)) {
     throw new Halt("blocked", planScopeBlockReason(rules));
   }
 

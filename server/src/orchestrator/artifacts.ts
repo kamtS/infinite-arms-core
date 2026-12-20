@@ -65,7 +65,8 @@ export function createArtifacts(
   function currentPlan(card: Card): string | null {
     if (!card.planRunId || card.planApproval === "none") return null;
     const run = store.getRun(card.planRunId);
-    if (!run || run.cardId !== card.id || run.status !== "planned" || !run.planDigest) return null;
+    const excepted = run?.status === "blocked" && card.sizeException?.planRunId === run.id;
+    if (!run || run.cardId !== card.id || (run.status !== "planned" && !excepted) || !run.planDigest) return null;
     if ((run.route.planner.provider === "demo") !== demo) return null;
     const manifest = store.getProduct(card.productSlug)?.manifest;
     const text = readArtifact(run.id, "plan");
@@ -86,7 +87,20 @@ export function createArtifacts(
     return readArtifact(latest.id, "plan");
   }
 
-  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan, splittablePlan };
+  /** A size exception covers a saved plan revision: the pending plan, or the latest blocked plan with a matching digest. */
+  function sizeExceptionPlan(card: Card): { runId: string; markdown: string } | null {
+    const pending = currentPlan(card);
+    if (pending && card.planRunId) return { runId: card.planRunId, markdown: pending };
+    const [latest] = store.listRunsForCard(card.id, 1);
+    if (!latest || latest.status !== "blocked" || latest.mode === "build" || !latest.planDigest) return null;
+    if ((latest.route.planner.provider === "demo") !== demo) return null;
+    const manifest = store.getProduct(card.productSlug)?.manifest;
+    const markdown = readArtifact(latest.id, "plan");
+    return manifest && markdown && latest.planDigest === planDigest(card, manifest, markdown)
+      ? { runId: latest.id, markdown } : null;
+  }
+
+  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan, splittablePlan, sizeExceptionPlan };
 }
 
 export type WriteArtifact = ReturnType<typeof createArtifacts>["writeArtifact"];

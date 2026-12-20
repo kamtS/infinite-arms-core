@@ -117,6 +117,14 @@ export interface IssueLink {
   updatedAt: string;
 }
 
+/** A person's explicit decision to let one oversized saved plan revision proceed. It lifts only the size gate. */
+export interface SizeException {
+  /** The saved plan run this exception covers. A different plan run is not covered. */
+  planRunId: string;
+  grantedBy: string;
+  grantedAt: string;
+}
+
 export interface Card {
   id: string;
   productSlug: string;
@@ -132,6 +140,8 @@ export interface Card {
   planApproval: PlanApprovalState;
   /** Original Plan Card awaiting approval or available for a retry. */
   planRunId?: string | null;
+  /** Set only while it covers `planRunId`; cleared when the plan or card scope changes. */
+  sizeException?: SizeException | null;
   /** Another card explicitly accepted with this plan, if any. */
   bundleCardId?: string | null;
   prUrl: string | null;
@@ -142,6 +152,11 @@ export interface Card {
   support?: CardSupportMeta | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** True when the card's size exception covers the plan revision it currently holds. */
+export function sizeExceptionCovers(card: Pick<Card, "planRunId" | "sizeException">): boolean {
+  return Boolean(card.sizeException && card.planRunId && card.sizeException.planRunId === card.planRunId);
 }
 
 /** Edits to scope invalidate a plan. Moving or reprioritising work does not. */

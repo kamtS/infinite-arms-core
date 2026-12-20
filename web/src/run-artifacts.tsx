@@ -5,6 +5,7 @@ import type {
 } from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { Banner } from "./dialog";
+import { sizeExceptionView, validGrantName } from "./size-exception";
 
 const ARTIFACTS: Array<{ name: ArtifactName; label: string }> = [
   { name: "plan", label: "Plan" },
@@ -19,7 +20,7 @@ export function artifactSource(card: Card, run: Run, name: ArtifactName): string
   return name === "plan" && card.planApproval !== "none" && card.planRunId ? card.planRunId : run.id;
 }
 
-export function RunArtifactsPanel({ card, run, artifacts, busy, maxPlanSize, onApprove, onSplit }: {
+export function RunArtifactsPanel({ card, run, artifacts, busy, maxPlanSize, onApprove, onSplit, onGrantException, onWithdrawException }: {
   card: Card;
   run: Run;
   artifacts: RunArtifacts | null;
@@ -27,6 +28,8 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, maxPlanSize, onA
   maxPlanSize?: MaxPlanSize;
   onApprove: (body: UpdateCardRequest) => void;
   onSplit: () => Promise<boolean>;
+  onGrantException: (planRunId: string, grantedBy: string) => Promise<boolean>;
+  onWithdrawException: () => Promise<boolean>;
 }) {
   const [tab, setTab] = useState<ArtifactName | null>(null);
   const [bundleId, setBundleId] = useState<string | null>(null);
@@ -61,7 +64,20 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, maxPlanSize, onA
             ? <BundleSuggestions cardId={card.id} selected={bundleId} onSelect={setBundleId} />
             : undefined}
           after={selected === "plan" && (card.planApproval === "pending" || run.status === "blocked")
-            ? (text) => <SplitOffer plan={text} busy={busy} maxPlanSize={maxPlanSize} onSplit={onSplit} />
+            ? (text) => (
+              <>
+                <SplitOffer plan={text} busy={busy} maxPlanSize={maxPlanSize} onSplit={onSplit} />
+                <SizeExceptionOffer
+                  card={card}
+                  plan={text}
+                  source={source}
+                  busy={busy}
+                  maxPlanSize={maxPlanSize}
+                  onGrant={onGrantException}
+                  onWithdraw={onWithdrawException}
+                />
+              </>
+            )
             : undefined}
         />
       ) : (
@@ -144,6 +160,68 @@ function SplitOffer({ plan, busy, maxPlanSize, onSplit }: {
         >
           Split into {children.length} cards
         </button>
+      )}
+    </fieldset>
+  );
+}
+
+/**
+ * A separate, confirmed action that lets one oversized plan revision through the size gate. It does not
+ * approve the plan: approval, protected paths, verification and review still apply.
+ */
+function SizeExceptionOffer({ card, plan, source, busy, maxPlanSize, onGrant, onWithdraw }: {
+  card: Card;
+  plan: string;
+  source: string;
+  busy: boolean;
+  maxPlanSize?: MaxPlanSize;
+  onGrant: (planRunId: string, grantedBy: string) => Promise<boolean>;
+  onWithdraw: () => Promise<boolean>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [name, setName] = useState("");
+  if (!planSizeBlocked(parsePlanSize(plan), maxPlanSize)) return null;
+  const granted = sizeExceptionView(card, source) === "granted" ? card.sizeException : null;
+  if (granted) {
+    return (
+      <fieldset className="stack tight">
+        <legend>Size exception</legend>
+        <p className="hint">
+          Allowed by {granted.grantedBy} on {new Date(granted.grantedAt).toLocaleString()}. It covers only this plan.
+          Editing the card or generating a new plan clears it.
+        </p>
+        <button type="button" disabled={busy} onClick={() => void onWithdraw()}>Withdraw size exception</button>
+      </fieldset>
+    );
+  }
+  const grantedBy = validGrantName(name);
+  return (
+    <fieldset className="stack tight">
+      <legend>Size exception</legend>
+      {confirming ? (
+        <>
+          <p className="hint">
+            This plan is over the size cap. Allowing it lifts only the size gate for this plan. You still approve the
+            plan, and protected paths, verification and independent review still apply.
+          </p>
+          <label>
+            Your name
+            <input value={name} maxLength={120} onChange={(event) => setName(event.target.value)} />
+          </label>
+          <div className="split">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !grantedBy}
+              onClick={() => void onGrant(source, grantedBy ?? "").then((ok) => { if (ok) setConfirming(false); })}
+            >
+              Confirm size exception
+            </button>
+            <button type="button" className="ghost" disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+          </div>
+        </>
+      ) : (
+        <button type="button" disabled={busy} onClick={() => setConfirming(true)}>Allow oversized plan…</button>
       )}
     </fieldset>
   );

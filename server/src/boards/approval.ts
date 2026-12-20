@@ -32,7 +32,7 @@ export async function checkExternalApproval(
   }
   if (manifest.rules.requirePlanApproval && pendingPlan) {
     const plan = pendingPlan(card);
-    if (plan && planBlocksWork(plan, manifest.rules)) return rejected(planScopeBlockReason(manifest.rules));
+    if (plan && planBlocksWork(plan, manifest.rules, card)) return rejected(planScopeBlockReason(manifest.rules));
   }
 
   const latest = store.listRunsForCard(card.id, 1)[0];
