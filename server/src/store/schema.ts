@@ -161,3 +161,9 @@ ALTER TABLE runs ADD COLUMN progress_seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE runs ADD COLUMN result_id TEXT;
 PRAGMA user_version = 7;
 `;
+
+// Version 8 records an operator cancel request for a remote run so the worker can stop within the grace period.
+export const workerCancelMigration = `
+ALTER TABLE runs ADD COLUMN cancel_requested_at TEXT;
+PRAGMA user_version = 8;
+`;

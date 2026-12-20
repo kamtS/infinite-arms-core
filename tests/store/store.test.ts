@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDefaultManifest, type Run } from "@infinite-arms/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createStore } from "../../server/src/store/db.js";
 import { loadManifests, saveManifest } from "../../server/src/config-loader.js";
 
@@ -93,6 +93,34 @@ describe("SQLite store", () => {
       expect(store.getRun("run-2")).toMatchObject({ status: "failed", error: "worker_lost" });
       expect(store.claimRun("b", 90)).toBeNull();
     } finally {
+      store.close();
+    }
+  });
+
+  it("fails a cancelled remote run as cancelled when the worker misses the grace period", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      store.createCard(makeInput());
+      store.createRun(run());
+      expect(store.requestRunCancel("run-1")).toBe("not_remote");
+      store.markRunRemote("run-1");
+      store.createWorkerEnrolment("e", "9999-01-01T00:00:00Z");
+      store.enrolWorker("e", {
+        id: "w", name: "w", enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null,
+        capabilities: { products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 } }
+      }, "a".repeat(64));
+      expect(store.claimRun("w", 3600)).not.toBeNull();
+      expect(store.requestRunCancel("run-1")).toBe("requested");
+      expect(store.listCancelRequests("w")).toEqual(["run-1"]);
+      expect(store.expireLeases()).toBe(0);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 31_000);
+      expect(store.expireLeases()).toBe(1);
+      expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "cancelled" });
+      expect(store.listCancelRequests("w")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
       store.close();
     }
   });

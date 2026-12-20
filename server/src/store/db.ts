@@ -6,7 +6,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -67,6 +67,8 @@ function eventFromRow(row: Row): RunEventRecord {
   };
 }
 
+const CANCEL_GRACE_SECONDS = 30;
+
 function workerFromRow(row: Row): WorkerRecord {
   return {
     id: row.id as string, name: row.name as string,
@@ -89,7 +91,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 7) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 8) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -111,6 +113,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "progress_seq")) db.exec(workerReportMigration);
       else db.exec("PRAGMA user_version = 7;");
+    }
+    if (version < 8) {
+      const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "cancel_requested_at")) db.exec(workerCancelMigration);
+      else db.exec("PRAGMA user_version = 8;");
     }
   });
 
@@ -416,7 +423,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     claimRun(workerId, leaseSeconds) {
       return transaction(() => {
-        failLeasedRuns("lease_expires_at <= ?", now());
+        sweepLeases();
         const workerRow = db.prepare("SELECT * FROM workers WHERE id = ? AND revoked_at IS NULL").get(workerId);
         if (!workerRow) return null;
         const capabilities = workerFromRow(workerRow).capabilities;
@@ -453,7 +460,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     recordWorkerProgress(workerId, runId, leaseId, seq, events, status, leaseSeconds) {
       return transaction(() => {
-        failLeasedRuns("lease_expires_at <= ?", now());
+        sweepLeases();
         const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
         if (!row || row.worker_id !== workerId || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
           return { outcome: "lease_lost" as const, lastSeq: 0 };
@@ -482,13 +489,41 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         return "accepted" as const;
       });
     },
+    requestRunCancel(runId) {
+      return transaction(() => {
+        sweepLeases();
+        const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
+        if (!row || !row.remote) return "not_remote" as const;
+        if (!activeStatuses.has(row.status as string)) return "not_active" as const;
+        if (!row.worker_id) {
+          db.prepare("UPDATE runs SET status = 'failed', error = 'cancelled', finished_at = ? WHERE id = ?").run(now(), runId);
+          this.appendRunEvent(runId, "done", { status: "failed", verdict: null });
+          return "cancelled" as const;
+        }
+        db.prepare("UPDATE runs SET cancel_requested_at = COALESCE(cancel_requested_at, ?) WHERE id = ?").run(now(), runId);
+        return "requested" as const;
+      });
+    },
+    listCancelRequests(workerId) {
+      return db.prepare(`SELECT id FROM runs WHERE worker_id = ? AND cancel_requested_at IS NOT NULL
+        AND status IN (${activeStatusesSql}) ORDER BY created_at, rowid`).all(workerId).map((row) => row.id as string);
+    },
     expireLeases() {
-      return transaction(() => failLeasedRuns("lease_expires_at <= ?", now()));
+      return transaction(sweepLeases);
     },
     recordLabelCreate(slug, label) {
       db.prepare("INSERT OR IGNORE INTO label_creates VALUES (?, ?, ?)").run(slug, label, now());
     }
   };
+
+  /** Fails runs whose lease lapsed, and cancelled runs whose worker missed the grace period. */
+  function sweepLeases(): number {
+    const failed = failLeasedRuns("lease_expires_at <= ?", now());
+    const stamp = now();
+    const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
+    return failed + (db.prepare(`UPDATE runs SET status = 'failed', error = 'cancelled', finished_at = ?
+      WHERE cancel_requested_at <= ? AND worker_id IS NOT NULL AND status IN (${activeStatusesSql})`).run(stamp, cutoff).changes as number);
+  }
 
   function failLeasedRuns(where: string, value: string): number {
     const stamp = now();

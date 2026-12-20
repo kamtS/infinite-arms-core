@@ -73,7 +73,7 @@ export function workerRoutes(store: FactoryStore) {
     const updated = store.heartbeatWorker(caller.id, capabilities(body.capabilities));
     if (!updated) throw new FactoryHttpError(401, "unauthorized", "Worker has been revoked.");
     store.extendLeases(caller.id, LEASE_SECONDS);
-    res.json({ protocol: PROTOCOL, lastHeartbeatAt: updated.lastHeartbeatAt, cancelRunIds: [] });
+    res.json({ protocol: PROTOCOL, lastHeartbeatAt: updated.lastHeartbeatAt, cancelRunIds: store.listCancelRequests(caller.id) });
   });
 
   worker.post("/claim", (req, res) => {
@@ -113,7 +113,7 @@ export function workerRoutes(store: FactoryStore) {
       res.status(409).json({ error: { code: "seq_gap", message: "Resend from the next sequence.", lastSeq: outcome.lastSeq } });
       return;
     }
-    res.json({ protocol: PROTOCOL, lastSeq: outcome.lastSeq, cancel: false });
+    res.json({ protocol: PROTOCOL, lastSeq: outcome.lastSeq, cancel: store.listCancelRequests(caller.id).includes(req.params.id) });
   });
 
   worker.post("/runs/:id/result", (req, res) => {
