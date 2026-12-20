@@ -104,6 +104,41 @@ describe("Infinite Arms API", () => {
       .send({ workerId: enrolled.body.workerId, capabilities }).expect(401);
   });
 
+  it("hands one remote run to exactly one of two competing workers", async () => {
+    const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
+    const capabilities = {
+      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
+    };
+    const enrol = async (name: string) => {
+      const enrolment = await remoteClient.post("/api/workers/enrolments")
+        .set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
+      return (await remoteClient.post("/api/worker/v1/enrol")
+        .send({ token: enrolment.body.token, name, capabilities }).expect(201)).body;
+    };
+    const [a, b] = [await enrol("a"), await enrol("b")];
+    store.createCard({
+      id: "remote-card", productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Remote", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+    });
+    store.createRun({
+      id: "remote-run", cardId: "remote-card", productSlug: "work", mode: "full", dryRun: true,
+      status: "queued", route: manifest.route, branch: "factory/remote", worktree: "", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+      createdAt: new Date().toISOString()
+    });
+    const claim = (worker: { workerId: string; token: string }) => remoteClient.post("/api/worker/v1/claim")
+      .set("Authorization", `Bearer ${worker.token}`).send({ workerId: worker.workerId });
+    await claim(a).expect(204);
+    store.markRunRemote("remote-run");
+    await claim({ workerId: b.workerId, token: a.token }).expect(403);
+    const results = await Promise.all([claim(a), claim(b)]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 204]);
+    const won = results.find((r) => r.status === 200)!.body;
+    expect(won).toMatchObject({ runId: "remote-run", leaseId: expect.any(String), product: { baseSha: "base" } });
+    expect(JSON.stringify(won)).not.toContain(a.token);
+  });
+
   it("keeps worker endpoints disabled by default", async () => {
     await client.post("/api/workers/enrolments").send({}).expect(404);
     await client.post("/api/worker/v1/enrol").send({}).expect(404);
