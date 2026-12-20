@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Router } from "express";
+import { Router, type Request } from "express";
 import {
   SUPPORT_TICKET_KINDS,
   sanitizeSupportRoute,
@@ -67,13 +67,40 @@ function parseSupportSubmission(raw: unknown): SupportTicketSubmission {
   return { kind, title, currentState, expectedOutcome, steps, context, reporter, honeypot };
 }
 
+export interface SupportIntakeOptions {
+  /** Server-side identity for the caller. The body's reporter is never trusted for identity. */
+  resolveReporter?: (req: Request) => SupportTicketSubmission["reporter"];
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
+}
+
+/** Per-client sliding window; expired keys are swept so the map stays bounded. */
+function createRateLimiter(max: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  let lastSweep = 0;
+  return (key: string, now = Date.now()): boolean => {
+    const cutoff = now - windowMs;
+    if (now - lastSweep >= windowMs) {
+      lastSweep = now;
+      for (const [k, stamps] of hits) if (!stamps.some((ts) => ts > cutoff)) hits.delete(k);
+    }
+    const recent = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
+    const allowed = recent.length < max;
+    if (allowed) recent.push(now);
+    hits.set(key, recent);
+    return allowed;
+  };
+}
+
 export function supportRoutes(
   store: FactoryStore,
   github: GithubGateway,
   persist: (manifest: FactoryManifest, expected: FactoryManifest | null) => void,
-  allowDemoRoute: boolean
+  allowDemoRoute: boolean,
+  options: SupportIntakeOptions = {}
 ): Router {
   const api = Router();
+  const allowClient = createRateLimiter(options.rateLimitMax ?? 20, options.rateLimitWindowMs ?? 15 * 60_000);
   const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
 
   api.patch("/products/:slug/support", (req, res) => {
@@ -96,10 +123,19 @@ export function supportRoutes(
     if (!manifest.support.enabled) {
       throw new FactoryHttpError(409, "support_disabled", "Support intake is disabled for this product.");
     }
-    const ticket = parseSupportSubmission(req.body);
-    if (manifest.support.requireIdentity && !ticket.reporter?.id && !ticket.reporter?.name) {
+    const verified = options.resolveReporter?.(req);
+    if (!allowClient(`${slug}:${verified?.id || req.ip || req.socket.remoteAddress || "unknown"}`)) {
+      throw new FactoryHttpError(429, "rate_limited", "Too many support requests. Please wait a few minutes and try again.");
+    }
+    const parsed = parseSupportSubmission(req.body);
+    if (manifest.support.requireIdentity && !verified?.id && !verified?.name) {
       throw new FactoryHttpError(401, "reporter_required", "Reporter identity is required for this product.");
     }
+    // The body's reporter is unverified display data: keep name/org, drop the client-chosen id.
+    const ticket: SupportTicketSubmission = {
+      ...parsed,
+      reporter: verified ?? (parsed.reporter ? { ...parsed.reporter, id: null } : undefined)
+    };
 
     const key = req.get("Idempotency-Key");
     if (key) {

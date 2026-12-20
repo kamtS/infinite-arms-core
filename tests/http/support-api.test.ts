@@ -246,4 +246,33 @@ describe("support HTTP API & widget asset", () => {
     expect([quickRes.body.card.id, secondQuick.body.card.id]).toContain(plannedIds[0]);
     expect(plannedIds).not.toContain(largeRes.body.card.id);
   });
+
+  it("rate limits intake and ignores a client-chosen reporter id", async () => {
+    const send = (n: number) =>
+      client.post("/api/products/acme/support/tickets").send({
+        kind: "bug",
+        title: `Report number ${n}`,
+        currentState: "Something is off on this screen.",
+        reporter: { id: `spoofed-${n}`, name: "Pat" }
+      });
+    const first = await send(0);
+    expect(first.status).toBe(201);
+    expect(JSON.stringify(first.body)).not.toContain("spoofed-0");
+    let limited = 0;
+    for (let n = 1; n <= 25; n++) if ((await send(n)).status === 429) limited++;
+    expect(limited).toBeGreaterThan(0);
+  });
+
+  it("does not let a client-supplied reporter satisfy requireIdentity", async () => {
+    const strict = { ...manifest.support, requireIdentity: true };
+    const patch = await client.patch("/api/products/acme/support").send({ support: strict });
+    expect(patch.status).toBe(200);
+    const res = await client.post("/api/products/acme/support/tickets").send({
+      kind: "bug",
+      title: "Needs identity",
+      currentState: "Cannot proceed.",
+      reporter: { id: "spoofed", name: "Pat" }
+    });
+    expect(res.status).toBe(401);
+  });
 });
