@@ -69,7 +69,7 @@ function parseSupportSubmission(raw: unknown): SupportTicketSubmission {
 
 export interface SupportIntakeOptions {
   /** Server-side identity for the caller. The body's reporter is never trusted for identity. */
-  resolveReporter?: (req: Request) => SupportTicketSubmission["reporter"];
+  resolveReporter?: (req: Request) => Promise<SupportTicketSubmission["reporter"]> | SupportTicketSubmission["reporter"];
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
 }
@@ -123,7 +123,7 @@ export function supportRoutes(
     if (!manifest.support.enabled) {
       throw new FactoryHttpError(409, "support_disabled", "Support intake is disabled for this product.");
     }
-    const verified = options.resolveReporter?.(req);
+    const verified = await options.resolveReporter?.(req);
     if (!allowClient(`${slug}:${verified?.id || req.ip || req.socket.remoteAddress || "unknown"}`)) {
       throw new FactoryHttpError(429, "rate_limited", "Too many support requests. Please wait a few minutes and try again.");
     }

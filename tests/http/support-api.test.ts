@@ -275,6 +275,41 @@ describe("support HTTP API & widget asset", () => {
     });
     expect(res.status).toBe(401);
   });
+
+  it("uses an async host session resolver for identity-required intake", async () => {
+    store.upsertProduct(parseManifest({
+      ...manifest,
+      support: { ...manifest.support, requireIdentity: true }
+    }));
+    const app = createHttp({
+      store,
+      github: createGithub(store, { mode: "demo" }),
+      digest: createDigest(store, { env: {} }),
+      providers,
+      orchestrator: fakeOrchestrator(),
+      configsDir,
+      supportIntake: {
+        resolveReporter: async (req) =>
+          req.params.slug === "acme" && req.get("cookie") === "sid=known-session"
+            ? { id: "verified-user", name: "Pat", org: null }
+            : null
+      }
+    });
+    const submission = {
+      kind: "bug",
+      title: "Identity required report",
+      currentState: "The account page does not load.",
+      reporter: { id: "spoofed-user", name: "Someone else" }
+    };
+    const anonymous = await request(app).post("/api/products/acme/support/tickets").send(submission);
+    expect(anonymous.status).toBe(401);
+
+    const verified = await request(app).post("/api/products/acme/support/tickets")
+      .set("Cookie", "sid=known-session").send(submission);
+    expect(verified.status).toBe(201);
+    expect(verified.body.card.body).toContain("verified-user");
+    expect(verified.body.card.body).not.toContain("spoofed-user");
+  });
 });
 
 describe("trust proxy", () => {
