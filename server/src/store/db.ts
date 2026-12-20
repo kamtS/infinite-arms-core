@@ -477,11 +477,16 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     recordWorkerResult(workerId, runId, leaseId, resultId, result) {
       return transaction(() => {
+        sweepLeases();
         const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
         if (!row || row.worker_id !== workerId) return "stale_result" as const;
         if (row.result_id === resultId) return "duplicate" as const;
         if (row.result_id || row.lease_id !== leaseId || !activeStatuses.has(row.status as string) ||
           row.base_sha !== result.baseSha) return "stale_result" as const;
+        // Cancellation only permits an acknowledgement, never a late success or other terminal outcome.
+        if (row.cancel_requested_at && (result.status !== "failed" || result.error !== "cancelled")) {
+          return "stale_result" as const;
+        }
         if (String(row.lease_expires_at) <= now()) return "stale_result" as const;
         db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, error = ?, finished_at = ?
           WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, result.error, now(), runId);
