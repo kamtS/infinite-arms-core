@@ -34,6 +34,8 @@ Use a fine-grained GitHub token scoped strictly to `Issues: Read and write` on t
 
 The reusable relay limits anonymous requests to 8 per 15 minutes by default. Without a `resolveClientKey` callback, anonymous requests share one bucket: client-supplied `X-Forwarded-For` and `CF-Connecting-IP` headers are not trusted. Supply a network key only after your host or reverse proxy verifies the source. The Express example uses `req.ip`; configure Express `trust proxy` for your actual proxy before relying on a forwarded address. When `requireIdentity` is true, implement `resolveReporter` using your product's server-side session; the sample cannot infer your product's authentication system.
 
+If you embed the Infinite Arms HTTP app, pass `supportIntake.resolveReporter` to `createHttp`. It receives the Express request (including `req.params.slug`) and may be async. Resolve the reporter from a server-validated session for that product; never copy `req.body.reporter` or a caller-supplied identity header. Without this callback, products with `requireIdentity: true` return 401. The built-in CLI does not have access to product sessions, so those products need a host relay with its own session resolver.
+
 > **Public vs. private repositories:** When using the `github-issues` sink on a public repository, submitted tickets become public GitHub issues. Use a private repository or the `builtin` sink when support tickets must stay private.
 
 ## 3. Tunable Support Triage (`support` in `factory.config.json`)

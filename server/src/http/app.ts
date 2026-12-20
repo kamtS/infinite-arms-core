@@ -14,7 +14,7 @@ import { cardRoutes } from "./cards.js";
 import { asyncRoute, FactoryHttpError, jsonErrors, notFound } from "./errors.js";
 import { isLoopbackHostHeader, requireBearer, type RemoteAccess } from "./loopback.js";
 import { runRoutes } from "./runs.js";
-import { supportRoutes } from "./support.js";
+import { supportRoutes, type SupportIntakeOptions } from "./support.js";
 import { bodyFields, invalidBody, oneOf, text, validateManifest, validateRoute } from "./validation.js";
 
 interface HttpDependencies {
@@ -37,6 +37,8 @@ interface HttpDependencies {
   boardAdapterFor?: (manifest: FactoryManifest) => BoardAdapter;
   /** Express `trust proxy` setting; only set it when a reverse proxy you control fronts this server. */
   trustProxy?: number | string;
+  /** Host-verified support identity and intake limits for embedded deployments. */
+  supportIntake?: SupportIntakeOptions;
 }
 
 function boardIdFor(name: string, manifest: FactoryManifest): string {
@@ -66,7 +68,7 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export function createHttp({
   store, github, orchestrator, digest, providers, configsDir = "configs", webDist = "web/dist",
-  serveUi = true, remote = null, boardAdapterFor, trustProxy
+  serveUi = true, remote = null, boardAdapterFor, trustProxy, supportIntake
 }: HttpDependencies) {
   const app = express();
   const api = express.Router();
@@ -253,7 +255,7 @@ export function createHttp({
 
   api.use(cardRoutes(store, github, orchestrator, providers));
   api.use(runRoutes(store, orchestrator));
-  api.use(supportRoutes(store, github, persist, allowDemoRoute));
+  api.use(supportRoutes(store, github, persist, allowDemoRoute, supportIntake));
   api.use(() => notFound("Endpoint"));
   app.use("/api", api);
 
