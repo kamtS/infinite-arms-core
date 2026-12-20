@@ -171,6 +171,46 @@ function containsSequence(haystack: string[], needle: string[]): boolean {
 }
 
 /**
+ * Lower-cased words with quoted arguments re-split (so `sh -c "git push"` is
+ * seen as `sh -c git push`) and path-qualified binaries reduced to their
+ * basename (so `/bin/rm` matches `rm`).
+ */
+function commandWords(command: string): string[] {
+  return tokenizeCommand(command)
+    .flatMap((w) => w.split(/\s+/))
+    .filter(Boolean)
+    .map((w) => (w.includes("/") && !w.startsWith("-") ? path.posix.basename(w) : w).toLowerCase());
+}
+
+/**
+ * Fold equivalent spellings onto one form: `git -C dir -c k=v push` becomes
+ * `git push`, and `rm -r -f` / `rm -fr` become `rm -fr`.
+ */
+function canonical(words: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i]!;
+    if (out[out.length - 1] === "git") {
+      if (w === "-c" || w === "-C" || w === "--exec-path" || w === "--namespace") { i += 1; continue; }
+      if (w.startsWith("--git-dir") || w.startsWith("--work-tree") || w === "--no-pager" || w === "-p") continue;
+    }
+    if (/^-[a-z]+$/i.test(w)) {
+      const letters = new Set(w.slice(1).toLowerCase());
+      let j = i + 1;
+      while (j < words.length && /^-[a-z]+$/i.test(words[j]!)) {
+        for (const c of words[j]!.slice(1).toLowerCase()) letters.add(c);
+        j += 1;
+      }
+      out.push(`-${[...letters].sort().join("")}`);
+      i = j - 1;
+      continue;
+    }
+    out.push(w);
+  }
+  return out;
+}
+
+/**
  * A command is denied when any deny entry's words appear contiguously in it
  * (so `npx firebase deploy --only hosting` is caught by `firebase deploy`),
  * or when it relies on shell syntax.
@@ -178,10 +218,10 @@ function containsSequence(haystack: string[], needle: string[]): boolean {
 export function checkCommandAllowed(command: string, denyCommands: string[]): { allowed: boolean; reason?: string } {
   const trimmed = command.trim();
   if (!trimmed) return { allowed: false, reason: "Empty command." };
-  const words = tokenizeCommand(trimmed).map((w) => w.toLowerCase());
+  const words = commandWords(trimmed);
   for (const entry of denyCommands) {
-    const needle = tokenizeCommand(entry.trim()).map((w) => w.toLowerCase());
-    if (containsSequence(words, needle)) {
+    const needle = commandWords(entry.trim());
+    if (containsSequence(words, needle) || containsSequence(canonical(words), canonical(needle))) {
       return { allowed: false, reason: `Command matches denied pattern "${entry.trim()}".` };
     }
   }
