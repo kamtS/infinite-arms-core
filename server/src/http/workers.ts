@@ -5,6 +5,7 @@ import { FactoryHttpError } from "./errors.js";
 import { bodyFields, invalidBody, text } from "./validation.js";
 
 const PROTOCOL = 1;
+const LEASE_SECONDS = 90;
 const ENROLMENT_MS = 15 * 60 * 1000;
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const token = () => randomBytes(32).toString("base64url");
@@ -67,7 +68,25 @@ export function workerRoutes(store: FactoryStore) {
       !body.activeRunIds.every((id) => typeof id === "string"))) invalidBody("activeRunIds must be strings.");
     const updated = store.heartbeatWorker(caller.id, capabilities(body.capabilities));
     if (!updated) throw new FactoryHttpError(401, "unauthorized", "Worker has been revoked.");
+    store.extendLeases(caller.id, LEASE_SECONDS);
     res.json({ protocol: PROTOCOL, lastHeartbeatAt: updated.lastHeartbeatAt, cancelRunIds: [] });
+  });
+
+  worker.post("/claim", (req, res) => {
+    bodyFields(req.body, ["workerId"]);
+    const caller = res.locals.worker as WorkerRecord;
+    if (req.body?.workerId !== caller.id) throw new FactoryHttpError(403, "worker_mismatch", "Worker ID does not match token.");
+    const lease = store.claimRun(caller.id, LEASE_SECONDS);
+    if (!lease) {
+      res.status(204).end();
+      return;
+    }
+    const { run } = lease;
+    res.json({
+      protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
+      mode: run.mode, dryRun: run.dryRun, branch: run.branch,
+      product: { slug: run.productSlug, baseSha: run.baseSha }, cardId: run.cardId, route: run.route
+    });
   });
 
   admin.post("/enrolments", (req, res) => {

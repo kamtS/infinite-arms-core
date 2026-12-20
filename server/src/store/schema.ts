@@ -145,3 +145,12 @@ export const bundleCardMigration = `
 ALTER TABLE cards ADD COLUMN bundle_card_id TEXT REFERENCES cards(id);
 PRAGMA user_version = 4;
 `;
+
+// Version 6 pins a run to one worker under a lease. Only runs marked remote are claimable.
+export const workerLeaseMigration = `
+ALTER TABLE runs ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN worker_id TEXT REFERENCES workers(id);
+ALTER TABLE runs ADD COLUMN lease_id TEXT;
+ALTER TABLE runs ADD COLUMN lease_expires_at TEXT;
+PRAGMA user_version = 6;
+`;

@@ -4,9 +4,9 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
-import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, WorkerRecord } from "../contracts.js";
+import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration, workerLeaseMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -87,7 +87,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 5) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 6) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -100,6 +100,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     }
     if (version < 4) db.exec(bundleCardMigration);
     if (version < 5) db.exec("PRAGMA user_version = 5;");
+    if (version < 6) {
+      const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "remote")) db.exec(workerLeaseMigration);
+      else db.exec("PRAGMA user_version = 6;");
+    }
   });
 
   function transaction<T>(write: () => T): T {
@@ -391,13 +396,67 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       return row ? workerFromRow(row) : null;
     },
     revokeWorker(id) {
-      return db.prepare("UPDATE workers SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-        .run(now(), id).changes > 0;
+      return transaction(() => {
+        const revoked = db.prepare("UPDATE workers SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+          .run(now(), id).changes > 0;
+        if (revoked) failLeasedRuns("worker_id = ?", id);
+        return revoked;
+      });
+    },
+    markRunRemote(runId) {
+      return db.prepare("UPDATE runs SET remote = 1 WHERE id = ? AND status = 'queued' AND worker_id IS NULL")
+        .run(runId).changes > 0;
+    },
+    claimRun(workerId, leaseSeconds) {
+      return transaction(() => {
+        failLeasedRuns("lease_expires_at <= ?", now());
+        const workerRow = db.prepare("SELECT * FROM workers WHERE id = ? AND revoked_at IS NULL").get(workerId);
+        if (!workerRow) return null;
+        const capabilities = workerFromRow(workerRow).capabilities;
+        const max = (capabilities.capacity as { maxConcurrentRuns?: number } | undefined)?.maxConcurrentRuns ?? 0;
+        const held = Number(db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE worker_id = ?
+          AND status IN (${activeStatusesSql})`).get(workerId)?.n);
+        if (held >= max) return null;
+        const ready = new Set((Array.isArray(capabilities.products) ? capabilities.products : [])
+          .filter((p): p is { slug: string; checkoutPresent: boolean } =>
+            Boolean(p) && typeof p === "object" && (p as { checkoutPresent?: unknown }).checkoutPresent === true)
+          .map((p) => p.slug));
+        for (const row of db.prepare(`SELECT * FROM runs WHERE remote = 1 AND status = 'queued' AND worker_id IS NULL
+          ORDER BY created_at, rowid`).all()) {
+          if (!ready.has(row.product_slug as string)) continue;
+          const leaseId = randomUUID();
+          const leaseExpiresAt = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+          const claimed = db.prepare(`UPDATE runs SET worker_id = ?, lease_id = ?, lease_expires_at = ?
+            WHERE id = ? AND worker_id IS NULL AND status = 'queued' RETURNING *`).get(workerId, leaseId, leaseExpiresAt, row.id as string);
+          if (claimed) return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt } satisfies RunLease;
+        }
+        return null;
+      });
+    },
+    extendLeases(workerId, leaseSeconds) {
+      db.prepare(`UPDATE runs SET lease_expires_at = ? WHERE worker_id = ? AND status IN (${activeStatusesSql})`)
+        .run(new Date(Date.now() + leaseSeconds * 1000).toISOString(), workerId);
+    },
+    getRunLease(runId) {
+      const row = db.prepare("SELECT worker_id, lease_id, lease_expires_at FROM runs WHERE id = ?").get(runId);
+      return row ? {
+        workerId: row.worker_id as string | null, leaseId: row.lease_id as string | null,
+        leaseExpiresAt: row.lease_expires_at as string | null
+      } : null;
+    },
+    expireLeases() {
+      return transaction(() => failLeasedRuns("lease_expires_at <= ?", now()));
     },
     recordLabelCreate(slug, label) {
       db.prepare("INSERT OR IGNORE INTO label_creates VALUES (?, ?, ?)").run(slug, label, now());
     }
   };
+
+  function failLeasedRuns(where: string, value: string): number {
+    const stamp = now();
+    return db.prepare(`UPDATE runs SET status = 'failed', error = 'worker_lost', finished_at = ?
+      WHERE ${where} AND worker_id IS NOT NULL AND status IN (${activeStatusesSql})`).run(stamp, value).changes as number;
+  }
 
   function updateRow<T>(
     table: "cards" | "runs", id: string, patch: object, columns: Record<string, string>,

@@ -68,6 +68,13 @@ export interface WorkerRecord {
   revokedAt: string | null;
 }
 
+export interface RunLease {
+  run: Run;
+  workerId: string;
+  leaseId: string;
+  leaseExpiresAt: string;
+}
+
 export interface FactoryStore {
   close(): void;
   transaction<T>(write: () => T): T;
@@ -168,6 +175,12 @@ export interface FactoryStore {
   listWorkers(): WorkerRecord[];
   heartbeatWorker(id: string, capabilities: Record<string, unknown>): WorkerRecord | null;
   revokeWorker(id: string): boolean;
+  // Remote runs: pin a queued remote run to one worker under a lease. Expired or revoked leases fail the run as worker_lost.
+  markRunRemote(runId: string): boolean;
+  claimRun(workerId: string, leaseSeconds: number): RunLease | null;
+  extendLeases(workerId: string, leaseSeconds: number): void;
+  getRunLease(runId: string): { workerId: string | null; leaseId: string | null; leaseExpiresAt: string | null } | null;
+  expireLeases(): number;
 }
 
 export interface GithubIssueRemote {

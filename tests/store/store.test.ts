@@ -58,6 +58,45 @@ describe("SQLite store", () => {
     }
   });
 
+  it("pins a remote run to one worker, fails lost leases, and rejects revoked workers", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      for (const id of ["one", "two"]) store.createCard({ ...makeInput(), id });
+      store.createRun(run());
+      store.createRun(run({ id: "run-2", cardId: "two" }));
+      const capabilities = {
+        protocol: 1, products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 }
+      };
+      for (const [id, hash] of [["a", "a"], ["b", "b"]] as const) {
+        store.createWorkerEnrolment(`enrol-${id}`, "9999-01-01T00:00:00Z");
+        store.enrolWorker(`enrol-${id}`, {
+          id, name: id, capabilities, enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+        }, hash.repeat(64));
+      }
+      expect(store.claimRun("a", 90)).toBeNull();
+      expect(store.markRunRemote("run-1")).toBe(true);
+      const first = store.claimRun("a", 90);
+      expect(first).toMatchObject({ workerId: "a", run: { id: "run-1" } });
+      expect(store.claimRun("b", 90)).toBeNull();
+      expect(store.getRunLease("run-1")).toMatchObject({ workerId: "a", leaseId: first?.leaseId });
+      expect(store.claimRun("a", 90)).toBeNull();
+      expect(store.markRunRemote("run-2")).toBe(true);
+      expect(store.claimRun("b", 90)).toMatchObject({ workerId: "b", run: { id: "run-2" } });
+
+      expect(store.claimRun("a", -1)).toBeNull();
+      store.extendLeases("a", -1);
+      expect(store.expireLeases()).toBe(1);
+      expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "worker_lost" });
+      expect(store.getRun("run-2")?.status).toBe("queued");
+      expect(store.revokeWorker("b")).toBe(true);
+      expect(store.getRun("run-2")).toMatchObject({ status: "failed", error: "worker_lost" });
+      expect(store.claimRun("b", 90)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
   it("upgrades v1 once, preserving history while retiring unbound approvals", () => {
     const directory = mkdtempSync(join(tmpdir(), "factory-migrate-"));
     const file = join(directory, "old.sqlite");
