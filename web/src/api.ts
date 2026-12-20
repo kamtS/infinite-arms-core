@@ -17,6 +17,7 @@ import type {
   ProvidersResponse,
   Run,
   RunDetailResponse,
+  GrantSizeExceptionRequest,
   StartRunRequest,
   SubmitSupportTicketRequest,
   SubmitSupportTicketResponse,
@@ -384,6 +385,18 @@ export const api = {
   splitCard(cardId: string): Promise<Card[]> {
     return request(`/api/cards/${encodeURIComponent(cardId)}/split`, { method: "POST", json: {} }).then(({ parsed }) =>
       ((parsed as { cards: unknown[] }).cards ?? []).map(asCard)
+    );
+  },
+
+  grantSizeException(cardId: string, body: GrantSizeExceptionRequest): Promise<Card> {
+    return request(`/api/cards/${encodeURIComponent(cardId)}/size-exception`, { method: "POST", json: body }).then(
+      ({ parsed }) => asCard((parsed as { card: unknown }).card)
+    );
+  },
+
+  withdrawSizeException(cardId: string): Promise<Card> {
+    return request(`/api/cards/${encodeURIComponent(cardId)}/size-exception`, { method: "DELETE" }).then(
+      ({ parsed }) => asCard((parsed as { card: unknown }).card)
     );
   },
 

@@ -265,6 +265,12 @@ export function CardDrawer({
             onSplit={() => run(async () => {
               for (const child of await api.splitCard(card.id)) onCard(child);
             }, false)}
+            onGrantException={(planRunId, grantedBy) => run(async () => {
+              onCard(await api.grantSizeException(card.id, { planRunId, grantedBy }));
+            }, false)}
+            onWithdrawException={() => run(async () => {
+              onCard(await api.withdrawSizeException(card.id));
+            }, false)}
           />
         )}
 
