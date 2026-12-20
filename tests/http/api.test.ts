@@ -183,6 +183,44 @@ describe("Infinite Arms API", () => {
     expect(store.getRun("report-run")).toMatchObject({ status: "pr_ready", verdict: "PASS", headSha: "head" });
   });
 
+  it("cancels remote runs at once when unclaimed, and signals the leased worker", async () => {
+    const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
+    const capabilities = {
+      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
+      capacity: { maxConcurrentRuns: 2, activeRuns: 0 }
+    };
+    const enrolment = await remoteClient.post("/api/workers/enrolments").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
+    const w = (await remoteClient.post("/api/worker/v1/enrol").send({ token: enrolment.body.token, name: "w", capabilities }).expect(201)).body;
+    for (const id of ["cancel-queued", "cancel-leased"]) store.createCard({
+      id: `card-${id}`, productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Cancel", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+    });
+    for (const id of ["cancel-queued", "cancel-leased"]) {
+      store.createRun({
+        id, cardId: `card-${id}`, productSlug: "work", mode: "full", dryRun: true,
+        status: "queued", route: manifest.route, branch: `factory/${id}`, worktree: "", baseSha: "base",
+        headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+        createdAt: new Date().toISOString()
+      });
+    }
+    store.markRunRemote("cancel-queued");
+    await remoteClient.post("/api/runs/cancel-queued/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(200);
+    expect(store.getRun("cancel-queued")).toMatchObject({ status: "failed", error: "cancelled" });
+    store.markRunRemote("cancel-leased");
+    const auth = { Authorization: `Bearer ${w.token}` };
+    const { leaseId } = (await remoteClient.post("/api/worker/v1/claim").set(auth).send({ workerId: w.workerId }).expect(200)).body;
+    const beat = () => remoteClient.post("/api/worker/v1/heartbeat").set(auth).send({ workerId: w.workerId, capabilities });
+    await beat().expect(200).expect((r) => expect(r.body.cancelRunIds).toEqual([]));
+    await remoteClient.post("/api/runs/cancel-leased/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(202);
+    await beat().expect(200).expect((r) => expect(r.body.cancelRunIds).toEqual(["cancel-leased"]));
+    await remoteClient.post("/api/worker/v1/runs/cancel-leased/progress").set(auth)
+      .send({ leaseId, seq: 1, events: [] }).expect(200).expect((r) => expect(r.body.cancel).toBe(true));
+    await remoteClient.post("/api/worker/v1/runs/cancel-leased/result").set(auth)
+      .send({ resultId: "c1", leaseId, status: "failed", baseSha: "base", error: "cancelled" }).expect(200);
+    expect(store.getRun("cancel-leased")).toMatchObject({ status: "failed", error: "cancelled" });
+    await remoteClient.post("/api/runs/cancel-leased/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(409);
+  });
+
   it("keeps worker endpoints disabled by default", async () => {
     await client.post("/api/workers/enrolments").send({}).expect(404);
     await client.post("/api/worker/v1/enrol").send({}).expect(404);
