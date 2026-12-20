@@ -283,6 +283,8 @@ export interface Orchestrator {
   isPlanCurrent?(card: Card): boolean;
   /** Markdown for the pending plan offered for approval, if any. */
   pendingPlanForCard?(card: Card): string | null;
+  /** Markdown for a plan whose suggested split a person may accept: pending, or blocked as too large. */
+  splittablePlanForCard?(card: Card): string | null;
   startRun(cardId: string, options?: StartRunOptions): Promise<Run>;
   cancelRun(runId: string): boolean;
   cancelAllActiveRuns?(): void;
