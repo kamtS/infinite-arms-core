@@ -171,6 +171,63 @@ function containsSequence(haystack: string[], needle: string[]): boolean {
 }
 
 /**
+ * Lower-cased words with quoted arguments re-split (so `sh -c "git push"` is
+ * seen as `sh -c git push`) and path-qualified binaries reduced to their
+ * basename (so `/bin/rm` matches `rm`).
+ */
+function commandWords(command: string): string[] {
+  return tokenizeCommand(command)
+    .flatMap((w) => w.split(/\s+/))
+    .filter(Boolean)
+    .map((w) => (w.includes("/") && !w.startsWith("-") ? path.posix.basename(w) : w).toLowerCase());
+}
+
+const LONG_FLAG_ALIASES: Record<string, string> = { "--recursive": "r", "--force": "f" };
+const GIT_VALUE_OPTIONS = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+
+interface SplitCommand {
+  positional: string[];
+  flags: Set<string>;
+}
+
+/**
+ * Separate words from options so equivalent spellings compare equal:
+ * `git -C dir --bare push` has positional `git push`, and `rm -rfv`, `rm -r -f`
+ * and `rm --recursive --force` all carry the flags r and f. Value-taking git
+ * global options consume their argument.
+ */
+function splitCommand(words: string[]): SplitCommand {
+  const positional: string[] = [];
+  const flags = new Set<string>();
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i]!;
+    const afterGit = positional[positional.length - 1] === "git";
+    if (afterGit && GIT_VALUE_OPTIONS.has(w)) {
+      i += 1;
+      continue;
+    }
+    if (/^-[a-z]+$/i.test(w)) {
+      for (const c of w.slice(1)) flags.add(c);
+      continue;
+    }
+    if (w.startsWith("--") && w.length > 2) {
+      flags.add(LONG_FLAG_ALIASES[w] ?? w);
+      continue;
+    }
+    positional.push(w);
+  }
+  return { positional, flags };
+}
+
+function matchesDeny(words: string[], needle: string[]): boolean {
+  if (containsSequence(words, needle)) return true;
+  const cmd = splitCommand(words);
+  const deny = splitCommand(needle);
+  if (!containsSequence(cmd.positional, deny.positional)) return false;
+  return [...deny.flags].every((f) => cmd.flags.has(f));
+}
+
+/**
  * A command is denied when any deny entry's words appear contiguously in it
  * (so `npx firebase deploy --only hosting` is caught by `firebase deploy`),
  * or when it relies on shell syntax.
@@ -178,10 +235,10 @@ function containsSequence(haystack: string[], needle: string[]): boolean {
 export function checkCommandAllowed(command: string, denyCommands: string[]): { allowed: boolean; reason?: string } {
   const trimmed = command.trim();
   if (!trimmed) return { allowed: false, reason: "Empty command." };
-  const words = tokenizeCommand(trimmed).map((w) => w.toLowerCase());
+  const words = commandWords(trimmed);
   for (const entry of denyCommands) {
-    const needle = tokenizeCommand(entry.trim()).map((w) => w.toLowerCase());
-    if (containsSequence(words, needle)) {
+    const needle = commandWords(entry.trim());
+    if (matchesDeny(words, needle)) {
       return { allowed: false, reason: `Command matches denied pattern "${entry.trim()}".` };
     }
   }

@@ -55,6 +55,24 @@ describe("protect.ts", () => {
     expect(checkCommandAllowed("npm test", deny)).toEqual({ allowed: true });
     expect(checkCommandAllowed("npm --prefix functions test", deny).allowed).toBe(true);
   });
+
+
+  it("is not bypassed by path-qualified binaries, quoted commands or reordered flags", () => {
+    const deny = ["git push", "rm -rf"];
+    expect(checkCommandAllowed("/usr/bin/git push origin main", deny).allowed).toBe(false);
+    expect(checkCommandAllowed('sh -c "git push"', deny).allowed).toBe(false);
+    expect(checkCommandAllowed("git -C . push", deny).allowed).toBe(false);
+    expect(checkCommandAllowed("git --no-pager push", deny).allowed).toBe(false);
+    expect(checkCommandAllowed("rm -fr build", deny).allowed).toBe(false);
+    expect(checkCommandAllowed("rm -r -f build", deny).allowed).toBe(false);
+    expect(checkCommandAllowed("/bin/rm -rf build", deny).allowed).toBe(false);
+    for (const c of ["rm -rfv build", "rm -v -rf build", "rm -r build -f", "rm --recursive --force build", "git --bare push", "git --paginate push", "git --git-dir x push", "git --namespace=x push", "git -c a=b push"]) {
+      expect(checkCommandAllowed(c, deny).allowed, c).toBe(false);
+    }
+    expect(checkCommandAllowed("rm -r build", deny).allowed).toBe(true);
+    expect(checkCommandAllowed("rm build/out.txt", deny).allowed).toBe(true);
+    expect(checkCommandAllowed("git -C . status", deny).allowed).toBe(true);
+  });
 });
 
 describe("verdict.ts", () => {
