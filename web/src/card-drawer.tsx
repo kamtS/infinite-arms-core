@@ -4,6 +4,7 @@ import type {
   Card,
   CardKind,
   ColumnId,
+  MaxPlanSize,
   Priority,
   ProviderHealth,
   ProviderId,
@@ -33,6 +34,7 @@ export function CardDrawer({
   demo,
   checkoutExists,
   requirePlanApproval,
+  maxPlanSize,
   providers,
   onClose,
   onCard
@@ -42,6 +44,7 @@ export function CardDrawer({
   demo: boolean;
   checkoutExists: boolean;
   requirePlanApproval: boolean;
+  maxPlanSize?: MaxPlanSize;
   providers: ProviderHealth[];
   onClose: () => void;
   onCard: (card: Card) => void;
@@ -257,7 +260,11 @@ export function CardDrawer({
             run={latest}
             artifacts={artifacts}
             busy={disabled || Boolean(active)}
+            maxPlanSize={maxPlanSize}
             onApprove={(body) => void patch(body)}
+            onSplit={() => run(async () => {
+              for (const child of await api.splitCard(card.id)) onCard(child);
+            }, false)}
           />
         )}
 

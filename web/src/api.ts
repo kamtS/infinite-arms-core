@@ -381,6 +381,12 @@ export const api = {
     }).then(({ parsed }) => asCard(parsed));
   },
 
+  splitCard(cardId: string): Promise<Card[]> {
+    return request(`/api/cards/${encodeURIComponent(cardId)}/split`, { method: "POST", json: {} }).then(({ parsed }) =>
+      ((parsed as { cards: unknown[] }).cards ?? []).map(asCard)
+    );
+  },
+
   startRun(cardId: string, body: StartRunRequest = {}): Promise<Run> {
     return request(`/api/cards/${encodeURIComponent(cardId)}/runs`, { method: "POST", json: body }).then(({ parsed }) =>
       asRun(parsed)

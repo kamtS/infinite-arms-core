@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { ArtifactName, BundleSuggestion, Card, Run, RunArtifacts, UpdateCardRequest } from "@infinite-arms/shared";
+import { parsePlanSize, parseSuggestedSplit, planSizeBlocked } from "@infinite-arms/shared";
+import type {
+  ArtifactName, BundleSuggestion, Card, MaxPlanSize, Run, RunArtifacts, UpdateCardRequest
+} from "@infinite-arms/shared";
 import { api, errorMessage } from "./api";
 import { Banner } from "./dialog";
 
@@ -16,12 +19,14 @@ export function artifactSource(card: Card, run: Run, name: ArtifactName): string
   return name === "plan" && card.planApproval !== "none" && card.planRunId ? card.planRunId : run.id;
 }
 
-export function RunArtifactsPanel({ card, run, artifacts, busy, onApprove }: {
+export function RunArtifactsPanel({ card, run, artifacts, busy, maxPlanSize, onApprove, onSplit }: {
   card: Card;
   run: Run;
   artifacts: RunArtifacts | null;
   busy: boolean;
+  maxPlanSize?: MaxPlanSize;
   onApprove: (body: UpdateCardRequest) => void;
+  onSplit: () => Promise<boolean>;
 }) {
   const [tab, setTab] = useState<ArtifactName | null>(null);
   const [bundleId, setBundleId] = useState<string | null>(null);
@@ -54,6 +59,9 @@ export function RunArtifactsPanel({ card, run, artifacts, busy, onApprove }: {
             : undefined}
           before={selected === "plan" && card.planApproval === "pending"
             ? <BundleSuggestions cardId={card.id} selected={bundleId} onSelect={setBundleId} />
+            : undefined}
+          after={selected === "plan" && (card.planApproval === "pending" || run.status === "blocked")
+            ? (text) => <SplitOffer plan={text} busy={busy} maxPlanSize={maxPlanSize} onSplit={onSplit} />
             : undefined}
         />
       ) : (
@@ -104,12 +112,50 @@ function BundleSuggestions({ cardId, selected, onSelect }: {
   );
 }
 
-function ArtifactText({ source, name, busy, onApprove, before }: {
+/** A too-large Plan Card offers its suggested split as one click: each bullet becomes an Intake card. */
+function SplitOffer({ plan, busy, maxPlanSize, onSplit }: {
+  plan: string;
+  busy: boolean;
+  maxPlanSize?: MaxPlanSize;
+  onSplit: () => Promise<boolean>;
+}) {
+  const [done, setDone] = useState(false);
+  if (!planSizeBlocked(parsePlanSize(plan), maxPlanSize)) return null;
+  const children = parseSuggestedSplit(plan);
+  if (children.length === 0) {
+    return <p className="hint">This plan is too large and has no suggested split. Generate the plan again.</p>;
+  }
+  return (
+    <fieldset className="stack tight">
+      <legend>Suggested split</legend>
+      <ul className="paths">
+        {children.map((child) => (
+          <li key={child.title}>{child.title} (Size {child.size})</li>
+        ))}
+      </ul>
+      {done ? (
+        <p className="hint">Split done. The new cards are in Intake.</p>
+      ) : (
+        <button
+          type="button"
+          className="primary"
+          disabled={busy}
+          onClick={() => void onSplit().then((ok) => { if (ok) setDone(true); })}
+        >
+          Split into {children.length} cards
+        </button>
+      )}
+    </fieldset>
+  );
+}
+
+function ArtifactText({ source, name, busy, onApprove, before, after }: {
   source: string;
   name: ArtifactName;
   busy: boolean;
   onApprove?: () => void;
   before?: ReactNode;
+  after?: (text: string) => ReactNode;
 }) {
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -132,6 +178,7 @@ function ArtifactText({ source, name, busy, onApprove, before }: {
       {onApprove ? (
         <button type="button" onClick={onApprove} disabled={busy || !text.trim()}>Approve plan</button>
       ) : null}
+      {after ? after(text) : null}
     </>
   );
 }

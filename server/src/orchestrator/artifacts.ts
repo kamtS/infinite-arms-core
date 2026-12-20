@@ -72,7 +72,21 @@ export function createArtifacts(
     return manifest && text && run.planDigest === planDigest(card, manifest, text) ? text : null;
   }
 
-  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan };
+  /**
+   * The plan a person can split: the pending plan, or the plan of the card's latest run when that run
+   * was blocked (a too-large plan halts as "blocked" and never becomes pending). The split children are
+   * intake cards that get their own plans, so a blocked plan needs no digest guard.
+   */
+  function splittablePlan(card: Card): string | null {
+    const pending = currentPlan(card);
+    if (pending) return pending;
+    const [latest] = store.listRunsForCard(card.id, 1);
+    if (!latest || latest.status !== "blocked" || latest.mode === "build") return null;
+    if ((latest.route.planner.provider === "demo") !== demo) return null;
+    return readArtifact(latest.id, "plan");
+  }
+
+  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan, splittablePlan };
 }
 
 export type WriteArtifact = ReturnType<typeof createArtifacts>["writeArtifact"];
