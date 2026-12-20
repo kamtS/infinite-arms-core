@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
-import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord } from "../contracts.js";
+import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
 import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, supportMetadataMigration } from "./schema.js";
 
@@ -65,6 +65,16 @@ function eventFromRow(row: Row): RunEventRecord {
   };
 }
 
+function workerFromRow(row: Row): WorkerRecord {
+  return {
+    id: row.id as string, name: row.name as string,
+    capabilities: JSON.parse(row.capabilities_json as string),
+    enrolledAt: row.enrolled_at as string,
+    lastHeartbeatAt: row.last_heartbeat_at as string | null,
+    revokedAt: row.revoked_at as string | null
+  };
+}
+
 function productFromRow(row: Row): { manifest: FactoryManifest; lastSyncedAt: string | null } {
   return { manifest: JSON.parse(row.manifest_json as string), lastSyncedAt: row.updated_after as string | null };
 }
@@ -77,7 +87,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 4) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 5) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -89,6 +99,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       }
     }
     if (version < 4) db.exec(bundleCardMigration);
+    if (version < 5) db.exec("PRAGMA user_version = 5;");
   });
 
   function transaction<T>(write: () => T): T {
@@ -346,6 +357,42 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     saveIdempotency(key, hash, response) {
       db.prepare("INSERT INTO idempotency VALUES (?, ?, ?, ?)").run(key, hash, response, now());
+    },
+    createWorkerEnrolment(tokenHash, expiresAt) {
+      db.prepare("INSERT INTO worker_enrolments (token_hash, expires_at) VALUES (?, ?)")
+        .run(tokenHash, expiresAt);
+    },
+    enrolWorker(tokenHash, worker, workerTokenHash) {
+      return transaction(() => {
+        const consumed = db.prepare(`UPDATE worker_enrolments SET used_at = ?
+          WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`).run(now(), tokenHash, now());
+        if (!consumed.changes) return false;
+        db.prepare(`INSERT INTO workers
+          (id, name, token_hash, capabilities_json, enrolled_at) VALUES (?, ?, ?, ?, ?)`)
+          .run(worker.id, worker.name, workerTokenHash, JSON.stringify(worker.capabilities), worker.enrolledAt);
+        return true;
+      });
+    },
+    getWorkerByTokenHash(tokenHash) {
+      const supplied = Buffer.from(tokenHash, "hex");
+      let match: Row | null = null;
+      for (const row of db.prepare("SELECT * FROM workers WHERE revoked_at IS NULL").all()) {
+        const expected = Buffer.from(row.token_hash as string, "hex");
+        if (expected.length === supplied.length && timingSafeEqual(expected, supplied)) match = row;
+      }
+      return match ? workerFromRow(match) : null;
+    },
+    listWorkers() {
+      return db.prepare("SELECT * FROM workers ORDER BY enrolled_at DESC").all().map(workerFromRow);
+    },
+    heartbeatWorker(id, capabilities) {
+      const row = db.prepare(`UPDATE workers SET capabilities_json = ?, last_heartbeat_at = ?
+        WHERE id = ? AND revoked_at IS NULL RETURNING *`).get(JSON.stringify(capabilities), now(), id);
+      return row ? workerFromRow(row) : null;
+    },
+    revokeWorker(id) {
+      return db.prepare("UPDATE workers SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+        .run(now(), id).changes > 0;
     },
     recordLabelCreate(slug, label) {
       db.prepare("INSERT OR IGNORE INTO label_creates VALUES (?, ?, ?)").run(slug, label, now());

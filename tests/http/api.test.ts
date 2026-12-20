@@ -76,6 +76,39 @@ afterEach(() => {
 });
 
 describe("Infinite Arms API", () => {
+  it("enrols a scoped worker, records heartbeats, and rejects a revoked token", async () => {
+    const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
+    const admin = (path: string) => remoteClient.post(path).set("Authorization", `Bearer ${TOKEN}`);
+    const capabilities = {
+      protocol: 1, providers: [], roles: [], products: [], capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
+    };
+    await remoteClient.post("/api/workers/enrolments").expect(401);
+    const enrolment = await admin("/api/workers/enrolments").send({}).expect(201);
+    const enrolled = await remoteClient.post("/api/worker/v1/enrol")
+      .send({ token: enrolment.body.token, name: "Mallory", capabilities }).expect(201);
+    expect(enrolled.body).toMatchObject({ protocol: 1, workerId: expect.any(String), token: expect.any(String) });
+    await remoteClient.post("/api/worker/v1/enrol")
+      .send({ token: enrolment.body.token, name: "Replay", capabilities }).expect(401);
+    await remoteClient.post("/api/worker/v1/heartbeat")
+      .set("Authorization", `Bearer ${TOKEN}`)
+      .send({ workerId: enrolled.body.workerId, capabilities }).expect(401);
+    await remoteClient.post("/api/worker/v1/heartbeat")
+      .set("Authorization", `Bearer ${enrolled.body.token}`)
+      .send({ workerId: enrolled.body.workerId, capabilities }).expect(200);
+    const listed = await remoteClient.get("/api/workers").set("Authorization", `Bearer ${TOKEN}`).expect(200);
+    expect(listed.body.workers[0]).toMatchObject({ name: "Mallory", lastHeartbeatAt: expect.any(String) });
+    expect(JSON.stringify(listed.body)).not.toContain(enrolled.body.token);
+    await admin(`/api/workers/${enrolled.body.workerId}/revoke`).send({}).expect(204);
+    await remoteClient.post("/api/worker/v1/heartbeat")
+      .set("Authorization", `Bearer ${enrolled.body.token}`)
+      .send({ workerId: enrolled.body.workerId, capabilities }).expect(401);
+  });
+
+  it("keeps worker endpoints disabled by default", async () => {
+    await client.post("/api/workers/enrolments").send({}).expect(404);
+    await client.post("/api/worker/v1/enrol").send({}).expect(404);
+  });
+
   it("serves health and run events while a delayed version probe refreshes once", async () => {
     const bin = join(configsDir, "slow-claude");
     const started = join(configsDir, "probe-started");

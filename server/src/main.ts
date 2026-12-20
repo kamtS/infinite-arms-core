@@ -45,7 +45,7 @@ async function main(): Promise<void> {
   }
   const app = createHttp({
     ...runtime, webDist: join(runtime.root, "web", "dist"), serveUi, remote: bind.remote,
-    trustProxy
+    trustProxy, workersEnabled: process.env.INFINITE_ARMS_WORKERS_ENABLED === "1"
   });
   const server = app.listen(port, host, () => {
     const address = server.address();

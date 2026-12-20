@@ -109,6 +109,20 @@ CREATE TABLE IF NOT EXISTS label_creates (
   created_at TEXT NOT NULL,
   PRIMARY KEY (product_slug, label)
 );
+CREATE TABLE IF NOT EXISTS worker_enrolments (
+  token_hash TEXT PRIMARY KEY,
+  expires_at TEXT NOT NULL,
+  used_at TEXT
+);
+CREATE TABLE IF NOT EXISTS workers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  capabilities_json TEXT NOT NULL,
+  enrolled_at TEXT NOT NULL,
+  last_heartbeat_at TEXT,
+  revoked_at TEXT
+);
 `;
 
 // Version 1 stored an approval flag without the identity of the approved
