@@ -35,6 +35,8 @@ interface HttpDependencies {
   remote?: RemoteAccess | null;
   /** Board adapter factory; defaults to `createBoardAdapter(manifest, { store, github })`. */
   boardAdapterFor?: (manifest: FactoryManifest) => BoardAdapter;
+  /** Express `trust proxy` setting; only set it when a reverse proxy you control fronts this server. */
+  trustProxy?: number | string;
 }
 
 function boardIdFor(name: string, manifest: FactoryManifest): string {
@@ -64,11 +66,12 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
 
 export function createHttp({
   store, github, orchestrator, digest, providers, configsDir = "configs", webDist = "web/dist",
-  serveUi = true, remote = null, boardAdapterFor
+  serveUi = true, remote = null, boardAdapterFor, trustProxy
 }: HttpDependencies) {
   const app = express();
   const api = express.Router();
   app.disable("x-powered-by");
+  if (trustProxy !== undefined) app.set("trust proxy", trustProxy);
   app.use(helmet());
   app.use((req, _res, next) => {
     const origin = req.get("origin");

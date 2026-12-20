@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { createBoardAdapter } from "./boards/index.js";
 import { openRuntime } from "./runtime.js";
 import { createHttp } from "./http/app.js";
-import { resolveBindPolicy } from "./http/loopback.js";
+import { parseTrustProxy, resolveBindPolicy } from "./http/loopback.js";
 import { endAllRunStreams } from "./http/runs.js";
 
 const SHUTDOWN_GRACE_MS = 10_000;
@@ -15,6 +15,15 @@ async function main(): Promise<void> {
   const bind = resolveBindPolicy(host, process.env);
   if (!bind.ok) {
     console.error(bind.reason);
+    process.exitCode = 1;
+    return;
+  }
+
+  let trustProxy: number | string | undefined;
+  try {
+    trustProxy = parseTrustProxy(process.env);
+  } catch (error) {
+    console.error((error as Error).message);
     process.exitCode = 1;
     return;
   }
@@ -35,7 +44,8 @@ async function main(): Promise<void> {
     console.info("No operator configs found. Demo mode loaded the bundled examples.");
   }
   const app = createHttp({
-    ...runtime, webDist: join(runtime.root, "web", "dist"), serveUi, remote: bind.remote
+    ...runtime, webDist: join(runtime.root, "web", "dist"), serveUi, remote: bind.remote,
+    trustProxy
   });
   const server = app.listen(port, host, () => {
     const address = server.address();

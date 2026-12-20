@@ -65,3 +65,19 @@ export function requireBearer(remote: RemoteAccess): RequestHandler {
     next();
   };
 }
+
+/**
+ * INFINITE_ARMS_TRUST_PROXY tells Express how many proxy hops (a number) or which proxy
+ * addresses (loopback, linklocal, uniquelocal or a CIDR list) to trust for X-Forwarded-For,
+ * so per-client rate limits key on the real client address behind a reverse proxy.
+ * Unset (the default) trusts no proxy header, so a client cannot spoof its address.
+ */
+export function parseTrustProxy(env: NodeJS.ProcessEnv): number | string | undefined {
+  const raw = env.INFINITE_ARMS_TRUST_PROXY?.trim();
+  if (!raw || /^(?:0|false|off|no)$/i.test(raw)) return undefined;
+  if (/^\d{1,2}$/.test(raw)) return Number(raw);
+  if (/^(?:true|on|yes)$/i.test(raw)) {
+    throw new Error("INFINITE_ARMS_TRUST_PROXY=true would trust any X-Forwarded-For value. Use a hop count or proxy addresses.");
+  }
+  return raw;
+}
