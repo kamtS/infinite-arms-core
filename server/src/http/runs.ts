@@ -17,21 +17,24 @@ export function endAllRunStreams(): number {
   return count;
 }
 
-export function runRoutes(store: FactoryStore, orchestrator: Orchestrator): Router {
+export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, workersEnabled = false): Router {
   const router = Router();
   const needRun = (id: string): Run => store.getRun(id) ?? notFound("Run");
 
   router.post("/cards/:cardId/runs", asyncRoute<{ cardId: string }>(async (req, res) => {
     const cardId = req.params.cardId;
     if (!store.getCard(cardId)) notFound("Card");
-    const body = bodyFields(req.body, ["mode", "dryRun", "publishPr"]);
+    const body = bodyFields(req.body, ["mode", "dryRun", "publishPr", "remote"]);
     const options: StartRunOptions = {};
     if (body.mode !== undefined) options.mode = oneOf(body.mode, ["plan", "build", "full"] as const, "run mode");
-    for (const field of ["dryRun", "publishPr"] as const) {
+    for (const field of ["dryRun", "publishPr", "remote"] as const) {
       const value = body[field];
       if (value === undefined) continue;
       if (typeof value !== "boolean") invalidBody(`${field} must be a boolean.`);
       options[field] = value;
+    }
+    if (options.remote && !workersEnabled) {
+      throw new FactoryHttpError(409, "workers_disabled", "Remote workers are not enabled on this coordinator.");
     }
     const run = await orchestrator.startRun(cardId, options);
     res.status(run.status === "queued" ? 202 : 201).json({ run });

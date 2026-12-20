@@ -256,6 +256,8 @@ export interface StartRunOptions {
   mode?: RunMode;
   dryRun?: boolean;
   publishPr?: boolean;
+  /** Queue the run for an enrolled worker instead of executing it here. Opt-in; the default stays single-host. */
+  remote?: boolean;
 }
 
 export interface BoardApprovalResult {

@@ -42,6 +42,17 @@ function fixture() {
 }
 
 describe("plan identity and run ownership (SQLite)", () => {
+  it("queues an opt-in remote run for a worker without executing it locally", async () => {
+    const { id, store, orchestrator, calls } = fixture();
+    const started = await orchestrator.startRun(id, { mode: "plan", remote: true });
+    expect(started).toMatchObject({ status: "queued" });
+    expect(store.getRunLease(started.id)).toMatchObject({ workerId: null, leaseId: null });
+    expect(await orchestrator.waitForRun(started.id)).toMatchObject({ status: "queued" });
+    expect(orchestrator.cancelRun(started.id)).toBe(false);
+    expect(store.requestRunCancel(started.id)).toBe("cancelled");
+    expect(calls).toEqual([]);
+  });
+
   it.each(["missing", "modified"])("rejects a %s approved plan without falling back to an older artifact", async kind => {
     const { id, store, run, orchestrator, calls, runsDir } = fixture();
     await run("plan");
