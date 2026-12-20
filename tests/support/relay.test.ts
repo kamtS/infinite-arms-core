@@ -28,14 +28,33 @@ describe("support relay hardening", () => {
     expect(res.status).toBe(401);
   });
 
-  it("rate-limits by network client, not by client-supplied reporter id", async () => {
+  it("ignores client-supplied reporter IDs and forwarding headers for rate limiting", async () => {
     const handler = createSupportRelayHandler({ repo: "o/r", githubToken: "t", rateLimitMax: 2, fetchImpl: makeFetch() as never });
     const statuses: number[] = [];
     for (let i = 0; i < 4; i++) {
-      const res = await handler(post({ ...ticket, reporter: { id: `rotating-${i}` } }, { "cf-connecting-ip": "203.0.113.9" }));
+      const res = await handler(post({ ...ticket, reporter: { id: `rotating-${i}` } }, {
+        "cf-connecting-ip": `203.0.113.${i}`,
+        "x-forwarded-for": `198.51.100.${i}`
+      }));
       statuses.push(res.status);
     }
     expect(statuses).toEqual([201, 201, 429, 429]);
+  });
+
+  it("uses a host-verified client key to give separate anonymous clients separate limits", async () => {
+    const verifiedClients = new WeakMap<Request, string>();
+    const handler = createSupportRelayHandler({
+      repo: "o/r", githubToken: "t", rateLimitMax: 1, fetchImpl: makeFetch() as never,
+      resolveClientKey: (request) => verifiedClients.get(request)
+    });
+    const submitAs = (client: string) => {
+      const request = post(ticket);
+      verifiedClients.set(request, client);
+      return handler(request);
+    };
+    expect((await submitAs("client-a")).status).toBe(201);
+    expect((await submitAs("client-b")).status).toBe(201);
+    expect((await submitAs("client-a")).status).toBe(429);
   });
 
   it("rejects oversized bodies before parsing", async () => {
