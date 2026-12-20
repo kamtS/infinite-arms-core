@@ -16,14 +16,16 @@ export interface SupportRelayOptions {
   sourceLabel?: string;
   /** Default false to avoid failing when a label does not exist on the target repo. */
   applyLabels?: boolean;
-  /** Restrict browser submissions to these exact origins. Omit to skip origin enforcement. */
+  /** Restrict browser submissions to these exact origins; POSTs without an Origin header are rejected. Omit to skip origin enforcement. */
   allowedOrigins?: readonly string[];
   /** Maximum tickets per client key per window (default 8 per 15 minutes). */
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
+  /** Maximum request body size in bytes (default 32 KiB). */
+  maxBodyBytes?: number;
   /** Optional host-app identity resolver (for example reading a session cookie). */
   resolveReporter?: (request: Request) => Promise<SupportTicketSubmission["reporter"]> | SupportTicketSubmission["reporter"];
-  /** Require a resolved reporter id/name before accepting tickets. */
+  /** Require a server-resolved reporter id/name before accepting tickets. Needs `resolveReporter`; client-supplied identity never counts. */
   requireIdentity?: boolean;
   /** Custom fetch implementation for testing. */
   fetchImpl?: typeof fetch;
@@ -113,9 +115,41 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
   const rateLimitMax = options.rateLimitMax ?? 8;
   const rateLimitWindowMs = options.rateLimitWindowMs ?? 15 * 60_000;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const maxBodyBytes = options.maxBodyBytes ?? 32 * 1024;
   const hits = new Map<string, number[]>();
+  let lastSweep = 0;
+
+  function sweep(now: number): void {
+    if (now - lastSweep < rateLimitWindowMs) return;
+    lastSweep = now;
+    const cutoff = now - rateLimitWindowMs;
+    for (const [key, stamps] of hits) {
+      if (!stamps.some((ts) => ts > cutoff)) hits.delete(key);
+    }
+  }
+
+  async function readBody(request: Request): Promise<string | null> {
+    const declared = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBodyBytes) return null;
+    if (!request.body) return "";
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBodyBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
 
   function allowClient(key: string, now: number): boolean {
+    sweep(now);
     const cutoff = now - rateLimitWindowMs;
     const recent = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
     if (recent.length >= rateLimitMax) {
@@ -142,13 +176,17 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
       return jsonResponse({ error: "Method not allowed." }, 405, cors);
     }
 
-    if (options.allowedOrigins?.length && origin && !options.allowedOrigins.includes(origin)) {
+    if (options.allowedOrigins?.length && (!origin || !options.allowedOrigins.includes(origin))) {
       return jsonResponse({ error: "Origin not allowed." }, 403);
     }
 
+    const rawBody = await readBody(request);
+    if (rawBody === null) {
+      return jsonResponse({ error: "Request body too large." }, 413, cors);
+    }
     let parsedJson: unknown;
     try {
-      parsedJson = await request.json();
+      parsedJson = JSON.parse(rawBody);
     } catch {
       return jsonResponse({ error: "Invalid JSON payload." }, 400, cors);
     }
@@ -158,13 +196,15 @@ export function createSupportRelayHandler(options: SupportRelayOptions): (reques
       return jsonResponse({ error: submission }, 400, cors);
     }
 
-    const resolvedReporter = options.resolveReporter ? await options.resolveReporter(request) : submission.reporter;
-    if (options.requireIdentity && !resolvedReporter?.id && !resolvedReporter?.name) {
+    // Only a host-resolved identity is trusted; the body's reporter is unverified display data.
+    const verifiedReporter = options.resolveReporter ? await options.resolveReporter(request) : undefined;
+    if (options.requireIdentity && !verifiedReporter?.id && !verifiedReporter?.name) {
       return jsonResponse({ error: "Sign in to submit a support ticket." }, 401, cors);
     }
+    const resolvedReporter = options.resolveReporter ? verifiedReporter : submission.reporter;
 
     const clientKey =
-      resolvedReporter?.id ||
+      verifiedReporter?.id ||
       request.headers.get("cf-connecting-ip") ||
       request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
       "anonymous";
