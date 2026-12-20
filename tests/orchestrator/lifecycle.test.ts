@@ -64,6 +64,80 @@ describe("plan identity and run ownership (SQLite)", () => {
     expect(orchestrator.splittablePlanForCard!(card)).toContain("## Suggested split");
   });
 
+  describe("size exception", () => {
+    const large = "## Plain-English Summary\n\nSize: L\n\n## Suggested split\n- One | Size: S | Paths: a/** | Check: ok\n";
+    async function blockedLargePlan() {
+      const f = fixture();
+      const roles: string[] = [];
+      f.providers.run = async (ctx) => {
+        roles.push(ctx.role);
+        const output = ctx.role === "planner" ? large : ctx.role === "reviewer" ? "VERDICT: PASS" : `${ctx.role} output`;
+        return { ok: true, output, exitCode: 0, provider: ctx.provider, model: null, authMode: "demo" };
+      };
+      const plan = await f.run("plan");
+      expect(plan).toMatchObject({ status: "blocked" });
+      const grant = () => f.store.updateCard(f.id, {
+        planApproval: "approved", planRunId: plan.id,
+        sizeException: { planRunId: plan.id, grantedBy: "Dan", grantedAt: "2026-12-21T00:00:00.000Z" }
+      })!;
+      return { ...f, plan, roles, grant };
+    }
+
+    it("offers the exact blocked plan revision and keeps it blocked without an exception", async () => {
+      const { id, store, run, plan, orchestrator, roles } = await blockedLargePlan();
+      expect(orchestrator.sizeExceptionPlanForCard!(store.getCard(id)!)).toEqual({ runId: plan.id, markdown: expect.stringContaining("Size: L") });
+      store.updateCard(id, { planApproval: "approved", planRunId: plan.id });
+      expect(await run("build")).toMatchObject({ status: "blocked" });
+      expect(roles).toEqual(["planner"]);
+    });
+
+    it("lets the covered plan build, then clears the exception when the PR is ready", async () => {
+      const { id, store, run, grant, roles } = await blockedLargePlan();
+      grant();
+      expect(await run("build")).toMatchObject({ status: "pr_ready" });
+      expect(roles).toEqual(["planner", "builder", "reviewer"]);
+      expect(store.getCard(id)).toMatchObject({ sizeException: null, planApproval: "none", planRunId: null });
+    });
+
+    it("keeps the exception across a failed build so a retry stays covered", async () => {
+      const { id, store, run, grant, providers } = await blockedLargePlan();
+      grant();
+      const ok = providers.run;
+      providers.run = async (ctx) => ctx.role === "builder"
+        ? { ok: false, output: "boom", exitCode: 1, provider: ctx.provider, model: null, authMode: "demo" } : ok(ctx);
+      expect(await run("build")).toMatchObject({ status: "failed" });
+      expect(store.getCard(id)).toMatchObject({ planApproval: "pending", sizeException: { grantedBy: "Dan" } });
+      providers.run = ok;
+      store.updateCard(id, { planApproval: "approved" });
+      expect(await run("build")).toMatchObject({ status: "pr_ready", error: null });
+    });
+
+    it.each([{ paths: ["new.ts"] }, { body: "changed" }, { kind: "feature" as const }])("clears it when card scope changes (%j)", async patch => {
+      const { id, store, run, grant } = await blockedLargePlan();
+      grant();
+      expect(store.updateCard(id, patch)).toMatchObject({ sizeException: null, planApproval: "none", planRunId: null });
+      expect(await run("build")).toMatchObject({ status: "blocked" });
+    });
+
+    it("does not cover a newer plan revision", async () => {
+      const { id, store, run, grant } = await blockedLargePlan();
+      grant();
+      const newer = await run("plan");
+      expect(newer.status).toBe("blocked");
+      expect(store.getCard(id)?.sizeException).toBeNull();
+      store.updateCard(id, { planApproval: "approved", planRunId: newer.id });
+      expect(await run("build")).toMatchObject({ status: "blocked" });
+    });
+
+    it("does not lift the independent-review gate", async () => {
+      const { id, store, run, grant } = await blockedLargePlan();
+      grant();
+      const route = store.getCard(id)!.route;
+      store.updateCard(id, { route: { ...route, reviewer: route.builder } });
+      expect(await run("build")).toMatchObject({ status: "blocked", error: expect.stringContaining("independent review") });
+    });
+  });
+
   it.each(["missing", "modified"])("rejects a %s approved plan without falling back to an older artifact", async kind => {
     const { id, store, run, orchestrator, calls, runsDir } = fixture();
     await run("plan");

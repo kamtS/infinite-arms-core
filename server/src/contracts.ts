@@ -10,6 +10,7 @@ import type {
   DigestPreviewResponse,
   DigestSendResponse,
   FactoryManifest,
+  SizeException,
   IssueLink,
   LabelSyncState,
   PlanApprovalState,
@@ -39,7 +40,7 @@ export interface ActivityRecord {
   productSlug: string;
   cardId: string;
   cardTitle: string;
-  kind: "column_change" | "run_finished" | "card_created" | "issue_published" | "plan_approved" | "support_ticket" | "support_grouped";
+  kind: "column_change" | "run_finished" | "card_created" | "issue_published" | "plan_approved" | "size_exception_granted" | "size_exception_cleared" | "support_ticket" | "support_grouped";
   summary: string;
   fromColumn?: ColumnId;
   toColumn?: ColumnId;
@@ -126,6 +127,7 @@ export interface FactoryStore {
       planApproval: PlanApprovalState;
       planRunId: string | null;
       bundleCardId: string | null;
+      sizeException: SizeException | null;
       prUrl: string | null;
       labelSync: LabelSyncState;
       latestRunStatus: RunStatus | null;
@@ -285,6 +287,8 @@ export interface Orchestrator {
   pendingPlanForCard?(card: Card): string | null;
   /** Markdown for a plan whose suggested split a person may accept: pending, or blocked as too large. */
   splittablePlanForCard?(card: Card): string | null;
+  /** The plan run a person may grant a size exception for: the pending plan, or the latest plan blocked as too large. */
+  sizeExceptionPlanForCard?(card: Card): { runId: string; markdown: string } | null;
   startRun(cardId: string, options?: StartRunOptions): Promise<Run>;
   cancelRun(runId: string): boolean;
   cancelAllActiveRuns?(): void;

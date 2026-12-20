@@ -63,7 +63,7 @@ export function cardRoutes(
     }
     if (patch.planApproval === "approved" && manifest.rules.requirePlanApproval) {
       const plan = orchestrator.pendingPlanForCard?.(current) ?? null;
-      if (plan && planBlocksWork(plan, manifest.rules)) {
+      if (plan && planBlocksWork(plan, manifest.rules, current)) {
         throw new FactoryHttpError(409, "plan_too_large", planScopeBlockReason(manifest.rules));
       }
     }
@@ -263,6 +263,57 @@ export function cardRoutes(
       return made;
     });
     res.status(201).json({ cards: created });
+  });
+
+  // A person explicitly lets one oversized plan revision through the size gate. Approval, protected paths,
+  // verification and independent review still apply.
+  api.post("/cards/:cardId/size-exception", (req, res) => {
+    const body = bodyFields(req.body, ["planRunId", "grantedBy"]);
+    const planRunId = text(body.planRunId, "plan run ID");
+    const grantedBy = text(body.grantedBy, "name").trim();
+    if (grantedBy.length > 120) invalidBody("Enter a name of 120 characters or fewer.");
+    const updated = store.transaction(() => {
+      const current = card(req.params.cardId);
+      const { manifest } = product(current.productSlug);
+      const active = store.getActiveRunForCard(current.id);
+      if (active) throw new FactoryHttpError(409, "run_in_progress", `Run ${active.id} is already in progress.`);
+      const saved = orchestrator.sizeExceptionPlanForCard?.(current) ?? null;
+      if (!saved || saved.runId !== planRunId) {
+        throw new FactoryHttpError(409, "plan_changed", "This plan has changed. Review the current plan before allowing the exception.");
+      }
+      if (!planBlocksWork(saved.markdown, manifest.rules)) {
+        throw new FactoryHttpError(409, "size_exception_not_needed", "This Plan Card is within the size cap.");
+      }
+      const next = store.updateCard(current.id, {
+        planApproval: current.planRunId === saved.runId ? current.planApproval : "pending",
+        planRunId: saved.runId,
+        sizeException: { planRunId: saved.runId, grantedBy, grantedAt: new Date().toISOString() }
+      }) ?? notFound("Card");
+      store.recordActivity({
+        productSlug: current.productSlug, cardId: current.id, cardTitle: current.title, kind: "size_exception_granted",
+        summary: `${grantedBy} allowed this oversized plan to proceed to approval.`
+      });
+      return next;
+    });
+    res.json({ card: updated });
+  });
+
+  // Withdraw a size exception. Any approval that relied on it is cleared too.
+  api.delete("/cards/:cardId/size-exception", (req, res) => {
+    bodyFields(req.body ?? {}, []);
+    const updated = store.transaction(() => {
+      const current = card(req.params.cardId);
+      if (!current.sizeException) throw new FactoryHttpError(409, "size_exception_missing", "This card has no size exception.");
+      const active = store.getActiveRunForCard(current.id);
+      if (active) throw new FactoryHttpError(409, "run_in_progress", `Run ${active.id} is already in progress.`);
+      const next = store.updateCard(current.id, { sizeException: null, planApproval: "none" }) ?? notFound("Card");
+      store.recordActivity({
+        productSlug: current.productSlug, cardId: current.id, cardTitle: current.title, kind: "size_exception_cleared",
+        summary: "The size exception was withdrawn."
+      });
+      return next;
+    });
+    res.json({ card: updated });
   });
 
   api.post("/cards/:cardId/publish", asyncRoute<{ cardId: string }>(async (req, res) => {

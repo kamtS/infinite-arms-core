@@ -1,9 +1,13 @@
 import {
-  parsePlanSize, planSizeBlocked, planTooLargeMessage,
+  parsePlanSize, planSizeBlocked, planTooLargeMessage, sizeExceptionCovers,
   type FactoryManifest, type Card
 } from "@infinite-arms/shared";
 
-export function planBlocksWork(planMarkdown: string, rules: FactoryManifest["rules"]): boolean {
+/** Whether the size gate stops this plan. A size exception on the card's current plan run lifts only this gate. */
+export function planBlocksWork(
+  planMarkdown: string, rules: FactoryManifest["rules"], card?: Pick<Card, "planRunId" | "sizeException">
+): boolean {
+  if (card && sizeExceptionCovers(card)) return false;
   return planSizeBlocked(parsePlanSize(planMarkdown), rules.maxPlanSize);
 }
 
@@ -12,9 +16,11 @@ export function planScopeBlockReason(rules: FactoryManifest["rules"]): string {
 }
 
 /** Fail when the pending plan is too large for approval or a build. */
-export function assertPlanScopeAllowsWork(planMarkdown: string | null | undefined, rules: FactoryManifest["rules"]): void {
+export function assertPlanScopeAllowsWork(
+  planMarkdown: string | null | undefined, rules: FactoryManifest["rules"], card?: Pick<Card, "planRunId" | "sizeException">
+): void {
   if (!planMarkdown?.trim()) return;
-  if (planBlocksWork(planMarkdown, rules)) {
+  if (planBlocksWork(planMarkdown, rules, card)) {
     throw new PlanScopeError(planScopeBlockReason(rules));
   }
 }
