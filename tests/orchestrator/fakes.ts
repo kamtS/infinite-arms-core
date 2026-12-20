@@ -178,10 +178,11 @@ export class FakeStore implements FactoryStore {
   saveIdempotency(): void {}
 }
 
-export function fakeGithub(mode: "demo" | "live", openPrs = 0): GithubGateway & { openPrs: number } {
+export function fakeGithub(mode: "demo" | "live", openPrs = 0): GithubGateway & { openPrs: number; syncedCards: Array<{ id: string; column: string }> } {
   return {
     mode,
     openPrs,
+    syncedCards: [],
     async listIssues() {
       return { issues: [], source: "demo" as const };
     },
@@ -191,7 +192,8 @@ export function fakeGithub(mode: "demo" | "live", openPrs = 0): GithubGateway & 
     async publishCard() {
       throw new Error("not used");
     },
-    async syncCardLabels() {
+    async syncCardLabels(_manifest, card) {
+      this.syncedCards.push({ id: card.id, column: card.column });
       return "read-only" as const;
     },
     async countOpenFactoryPrs() {
