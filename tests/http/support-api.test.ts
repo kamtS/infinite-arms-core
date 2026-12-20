@@ -276,3 +276,35 @@ describe("support HTTP API & widget asset", () => {
     expect(res.status).toBe(401);
   });
 });
+
+describe("trust proxy", () => {
+  it("keys intake rate limits on the forwarded client only when a proxy is trusted", async () => {
+    const build = (trustProxy?: number) => {
+      const s = createStore(":memory:");
+      s.upsertProduct(manifest);
+      return request(createHttp({
+        store: s,
+        github: createGithub(s, { mode: "demo" }),
+        digest: createDigest(s, { env: {} }),
+        providers,
+        orchestrator: fakeOrchestrator(),
+        configsDir: mkdtempSync(join(tmpdir(), "infinite-arms-support-proxy-")),
+        trustProxy
+      }));
+    };
+    const burst = async (c: ReturnType<typeof request>, forwarded: (n: number) => string) => {
+      let limited = 0;
+      for (let n = 0; n < 25; n++) {
+        const res = await c.post("/api/products/acme/support/tickets")
+          .set("X-Forwarded-For", forwarded(n))
+          .send({ kind: "bug", title: `Report ${n}`, currentState: "Something is off." });
+        if (res.status === 429) limited++;
+      }
+      return limited;
+    };
+    // Untrusted: rotating X-Forwarded-For does not dodge the limit.
+    expect(await burst(build(), (n) => `203.0.113.${n}`)).toBeGreaterThan(0);
+    // Trusted hop: each forwarded client gets its own bucket.
+    expect(await burst(build(1), (n) => `203.0.113.${n}`)).toBe(0);
+  });
+});

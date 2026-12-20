@@ -107,6 +107,8 @@ Never expose port `4317` directly to the public internet.
 
 Setting `INFINITE_ARMS_ALLOW_REMOTE=1` requires a bearer token even when the server binds to loopback behind a proxy. The token must contain at least 24 characters with no whitespace. Static assets and the health check remain public. The web UI prompts for the token and keeps it in memory for the current page. API clients must include the token on every other request, including event streams.
 
+Behind a reverse proxy, set `INFINITE_ARMS_TRUST_PROXY` to the number of proxy hops (for example `1`) or to proxy addresses (`loopback`, or a CIDR list) so per-client rate limits use the real client address from `X-Forwarded-For`. Leave it unset when no proxy is in front; `true` is rejected because it would trust any client-supplied header.
+
 ### Option A: Private VPN (Tailscale / WireGuard)
 
 1. Keep Infinite Arms Core bound to `127.0.0.1:4317` or your private VPN interface only.
