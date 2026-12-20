@@ -285,3 +285,33 @@ describe("registry + adapters with fake binaries", () => {
     expect(review.output.trim().split("\n").pop()).toBe("VERDICT: PASS");
   });
 });
+
+describe("Antigravity", () => {
+  it("sends one stdin turn in sandboxed plan mode and uses only the final response", async () => {
+    const bin = fakeBin("agy", `
+      const args = process.argv.slice(2);
+      const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      console.log(JSON.stringify({event:"step_update", text:"VERDICT: PASS"}));
+      console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",response: JSON.stringify({args,input})}}));
+    `);
+    const reg = createProviders({ ...BASE_ENV, FACTORY_ANTIGRAVITY_BIN: bin });
+    const request = ctx({ provider: "antigravity", role: "reviewer", model: "gemini-4-neon" });
+    const result = await reg.run(request);
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(result.output)).toEqual({
+      args: ["--print=", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--mode", "plan", "--sandbox", "--model", request.model],
+      input: { event: "user", message: { content: request.prompt } }
+    });
+    expect((await reg.run({ ...request, role: "builder", readOnly: false })).blockedReason).toMatch(/cannot run write phases/);
+    expect((await reg.run({ ...request, model: "--flag" })).blockedReason).toMatch(/flag/);
+  });
+
+  it("rejects unsuccessful responses even on exit zero", async () => {
+    const bin = fakeBin("agy-error", 'console.log(JSON.stringify({event:"result",result:{status:"ERROR",response:"VERDICT: PASS"}}))');
+    const reg = createProviders({ ...BASE_ENV, FACTORY_ANTIGRAVITY_BIN: bin });
+    const result = await reg.run(ctx({ provider: "antigravity" }));
+    expect(result.ok).toBe(false);
+    expect(result.output).not.toContain("PASS");
+  });
+});

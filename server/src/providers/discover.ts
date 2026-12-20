@@ -74,7 +74,7 @@ export const CLI_SPECS: Record<"claude" | "codex" | "tfcode" | "cursor" | "antig
     envKeys: ["XDG_CONFIG_HOME"],
     supportsWrite: false,
     readOnlyEnforced: false,
-    note: "no supported headless agent mode yet"
+    note: "plan mode with terminal sandbox; no builds"
   }
 };
 

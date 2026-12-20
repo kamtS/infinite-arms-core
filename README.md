@@ -79,7 +79,7 @@ Infinite Arms Core supports bring-your-own local CLI subscriptions (with minimal
 | **Codex CLI** | `codex` | Local subscription | Plan, Build, Critique | Read-only phases use OS read-only sandbox |
 | **TFCode** | `tfcode` | Local subscription | Plan, Build, Critique | Worktree diff-checked after read-only phases |
 | **Cursor** | `cursor` | Local subscription | Plan, Build, Critique | Read-only phases use `--mode plan` |
-| **Antigravity** | `antigravity` | Local subscription | Probe / detection slot | Binary discovery ready; execution adapter tracked for v0.2 |
+| **Antigravity** | `antigravity` | Local subscription | Planning and review only | Requires stream-json input and output, --mode plan and --sandbox. Set FACTORY_ANTIGRAVITY_BIN for agy. |
 | **Anthropic API** | `anthropic` | `ANTHROPIC_API_KEY` | Key detection slot | Presence detected without storing keys; execution tracked for v0.2 |
 | **OpenAI API** | `openai` | `OPENAI_API_KEY` | Key detection slot | Presence detected without storing keys; execution tracked for v0.2 |
 | **ToothFairyAI API** | `toothfairy` | `TOOTHFAIRY_API_KEY` | Key detection slot | Presence detected without storing keys; TFCode CLI runs ToothFairy today |
