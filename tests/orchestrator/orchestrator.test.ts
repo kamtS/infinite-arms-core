@@ -316,7 +316,8 @@ describe("orchestrator demo flow", () => {
       expect(prompts[role]).toContain("Accepted bundled cards");
       expect(prompts[role]).toContain("Fix receipt tax label");
     }
-    expect(store.getCard("card_2")?.column).toBe("in_review");
+    expect(store.getCard("card_2")?.column).toBe("ready");
+    expect(store.getCard("card_2")?.prUrl).toBeNull();
   });
 
   it("runs plan → build → verify → review and writes all five artifacts", async () => {
@@ -539,19 +540,26 @@ console.log('https://github.com/acme-org/acme-storefront/pull/123');
 `);
     chmodSync(ghBin, 0o755);
     const manifest = liveManifest(local);
-    manifest.rules.requirePlanApproval = false;
     const providers = scriptedProviders({
+      planner: () => "## Paths\n- src/feature.ts\nSize: S",
       builder: ctx => {
         writeFileSync(path.join(ctx.cwd, "src", "feature.ts"), "export const answer = 42;\n");
         return "changed";
       },
       reviewer: () => "VERDICT: PASS"
     });
-    const { orchestrator } = setup({ manifest, mode: "live", providers, ghBin });
-    const run = await orchestrator.startRun("card_1", { publishPr: true, dryRun: false });
+    const { orchestrator, store } = setup({ manifest, mode: "live", providers, ghBin, card: { paths: ["src/feature.ts"] } });
+    store.createCard({ ...makeCard({ id: "card_2", title: "Fix related detail", paths: ["src/feature.ts"] }) });
+    for (const id of ["card_1", "card_2"]) {
+      const plan = await orchestrator.startRun(id, { mode: "plan" });
+      expect((await orchestrator.waitForRun(plan.id))?.status).toBe("planned");
+    }
+    store.updateCard("card_1", { planApproval: "approved", bundleCardId: "card_2" });
+    const run = await orchestrator.startRun("card_1", { mode: "build", publishPr: true, dryRun: false });
     const done = (await orchestrator.waitForRun(run.id))!;
     expect(done).toMatchObject({ status: "pr_ready", prUrl: "https://github.com/acme-org/acme-storefront/pull/123" });
     expect(git("--git-dir", remote, "show-ref", "--heads")).toBe(`${done.headSha} refs/heads/${done.branch}`);
+    expect(store.getCard("card_2")).toMatchObject({ column: "in_review", prUrl: done.prUrl });
   });
 
   it("blocks when the builder touches a protected path", async () => {
