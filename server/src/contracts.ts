@@ -181,6 +181,14 @@ export interface FactoryStore {
   extendLeases(workerId: string, leaseSeconds: number): void;
   getRunLease(runId: string): { workerId: string | null; leaseId: string | null; leaseExpiresAt: string | null } | null;
   expireLeases(): number;
+  recordWorkerProgress(
+    workerId: string, runId: string, leaseId: string, seq: number,
+    events: Array<Record<string, unknown>>, status: RunStatus | null, leaseSeconds: number
+  ): { outcome: "accepted" | "duplicate" | "seq_gap" | "lease_lost"; lastSeq: number };
+  recordWorkerResult(
+    workerId: string, runId: string, leaseId: string, resultId: string,
+    result: { status: RunStatus; verdict: "PASS" | "FAIL" | null; headSha: string | null; baseSha: string; error: string | null }
+  ): "accepted" | "duplicate" | "stale_result";
 }
 
 export interface GithubIssueRemote {

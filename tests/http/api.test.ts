@@ -139,6 +139,50 @@ describe("Infinite Arms API", () => {
     expect(JSON.stringify(won)).not.toContain(a.token);
   });
 
+  it("accepts leased progress and exactly one fresh result, and rejects stale ones", async () => {
+    const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
+    const capabilities = {
+      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
+    };
+    const enrolment = await remoteClient.post("/api/workers/enrolments").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
+    const w = (await remoteClient.post("/api/worker/v1/enrol").send({ token: enrolment.body.token, name: "w", capabilities }).expect(201)).body;
+    store.createCard({
+      id: "report-card", productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Report", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+    });
+    store.createRun({
+      id: "report-run", cardId: "report-card", productSlug: "work", mode: "full", dryRun: true,
+      status: "queued", route: manifest.route, branch: "factory/report", worktree: "", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+      createdAt: new Date().toISOString()
+    });
+    store.markRunRemote("report-run");
+    const post = (path: string, body: object) => remoteClient.post(`/api/worker/v1/runs/report-run/${path}`)
+      .set("Authorization", `Bearer ${w.token}`).send(body);
+    const { leaseId } = (await remoteClient.post("/api/worker/v1/claim")
+      .set("Authorization", `Bearer ${w.token}`).send({ workerId: w.workerId }).expect(200)).body;
+    const secret = ["gh", "p_"].join("") + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const event = { role: "builder", stream: "stdout", text: `token ${secret} ok` };
+    await post("progress", { leaseId: "other", seq: 1, events: [event] }).expect(409);
+    await post("progress", { leaseId, seq: 2, events: [event] }).expect(409).expect((r) => expect(r.body.error.lastSeq).toBe(0));
+    await post("progress", { leaseId, seq: 1, events: [event], status: "building" }).expect(200);
+    await post("progress", { leaseId, seq: 1, events: [event] }).expect(200).expect((r) => expect(r.body.lastSeq).toBe(1));
+    expect(store.getRun("report-run")?.status).toBe("building");
+    const logs = store.listRunEvents("report-run").filter((e) => e.event === "log");
+    expect(logs).toHaveLength(1);
+    expect(JSON.stringify(logs)).not.toContain(secret);
+    const result = { resultId: "r1", leaseId, status: "pr_ready", verdict: "PASS", headSha: "head", baseSha: "base", error: null };
+    await post("result", { ...result, resultId: "r0", baseSha: "wrong" }).expect(409);
+    await post("result", { ...result, leaseId: "other" }).expect(409);
+    expect(store.getRun("report-run")?.status).toBe("building");
+    await post("result", result).expect(200).expect((r) => expect(r.body.recorded).toBe(true));
+    await post("result", result).expect(200).expect((r) => expect(r.body.recorded).toBe(false));
+    await post("result", { ...result, resultId: "r2", status: "failed" }).expect(409);
+    await post("progress", { leaseId, seq: 2, events: [event] }).expect(409);
+    expect(store.getRun("report-run")).toMatchObject({ status: "pr_ready", verdict: "PASS", headSha: "head" });
+  });
+
   it("keeps worker endpoints disabled by default", async () => {
     await client.post("/api/workers/enrolments").send({}).expect(404);
     await client.post("/api/worker/v1/enrol").send({}).expect(404);

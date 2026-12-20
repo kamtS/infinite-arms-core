@@ -154,3 +154,10 @@ ALTER TABLE runs ADD COLUMN lease_id TEXT;
 ALTER TABLE runs ADD COLUMN lease_expires_at TEXT;
 PRAGMA user_version = 6;
 `;
+
+// Version 7 records the last accepted progress sequence and the one accepted result per remote run.
+export const workerReportMigration = `
+ALTER TABLE runs ADD COLUMN progress_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN result_id TEXT;
+PRAGMA user_version = 7;
+`;

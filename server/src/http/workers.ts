@@ -1,11 +1,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type RequestHandler } from "express";
+import type { RunStatus } from "@infinite-arms/shared";
+import { redactTokens } from "../store/redact.js";
 import type { FactoryStore, WorkerRecord } from "../contracts.js";
 import { FactoryHttpError } from "./errors.js";
-import { bodyFields, invalidBody, text } from "./validation.js";
+import { bodyFields, invalidBody, oneOf, text } from "./validation.js";
 
 const PROTOCOL = 1;
 const LEASE_SECONDS = 90;
+const PROGRESS_STATUSES = ["planning", "building", "verifying", "reviewing"] as const satisfies readonly RunStatus[];
+const RESULT_STATUSES = ["planned", "pr_ready", "failed", "blocked"] as const satisfies readonly RunStatus[];
 const ENROLMENT_MS = 15 * 60 * 1000;
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const token = () => randomBytes(32).toString("base64url");
@@ -87,6 +91,45 @@ export function workerRoutes(store: FactoryStore) {
       mode: run.mode, dryRun: run.dryRun, branch: run.branch,
       product: { slug: run.productSlug, baseSha: run.baseSha }, cardId: run.cardId, route: run.route
     });
+  });
+
+  const leaseLost = () => new FactoryHttpError(409, "lease_lost", "This run is no longer leased to this worker.");
+
+  worker.post("/runs/:id/progress", (req, res) => {
+    const body = bodyFields(req.body, ["leaseId", "seq", "events", "status"]);
+    const caller = res.locals.worker as WorkerRecord;
+    if (!Number.isInteger(body.seq) || (body.seq as number) < 1) invalidBody("seq must be a positive integer.");
+    if (!Array.isArray(body.events) || body.events.length > 200) invalidBody("Send up to 200 events.");
+    const events = body.events.map((event): Record<string, unknown> => {
+      const fields = bodyFields(event, ["role", "stream", "text", "at"]);
+      return { ...fields, text: text(fields.text, "event text", true) };
+    });
+    const status = body.status === undefined ? null : oneOf(body.status, PROGRESS_STATUSES, "status");
+    const outcome = store.recordWorkerProgress(
+      caller.id, req.params.id, text(body.leaseId, "lease ID"), body.seq as number, events, status, LEASE_SECONDS
+    );
+    if (outcome.outcome === "lease_lost") throw leaseLost();
+    if (outcome.outcome === "seq_gap") {
+      res.status(409).json({ error: { code: "seq_gap", message: "Resend from the next sequence.", lastSeq: outcome.lastSeq } });
+      return;
+    }
+    res.json({ protocol: PROTOCOL, lastSeq: outcome.lastSeq, cancel: false });
+  });
+
+  worker.post("/runs/:id/result", (req, res) => {
+    const body = bodyFields(req.body, ["resultId", "leaseId", "status", "verdict", "headSha", "baseSha", "error"]);
+    const caller = res.locals.worker as WorkerRecord;
+    const verdict = body.verdict === null || body.verdict === undefined ? null : oneOf(body.verdict, ["PASS", "FAIL"] as const, "verdict");
+    const headSha = body.headSha === null || body.headSha === undefined ? null : text(body.headSha, "head SHA");
+    const error = body.error === null || body.error === undefined ? null : text(body.error, "error", true).slice(0, 2_000);
+    const outcome = store.recordWorkerResult(
+      caller.id, req.params.id, text(body.leaseId, "lease ID"), text(body.resultId, "result ID"), {
+        status: oneOf(body.status, RESULT_STATUSES, "status"), verdict, headSha, baseSha: text(body.baseSha, "base SHA"),
+        error: error === null ? null : redactTokens(error)
+      }
+    );
+    if (outcome === "stale_result") throw new FactoryHttpError(409, "stale_result", "This result was not accepted and changed nothing.");
+    res.json({ protocol: PROTOCOL, recorded: outcome === "accepted" });
   });
 
   admin.post("/enrolments", (req, res) => {
