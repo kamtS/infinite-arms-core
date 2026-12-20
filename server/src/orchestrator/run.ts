@@ -138,7 +138,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
   async function syncBundledLabels(state: RunState, bundled: Card): Promise<void> {
     try {
       const labelSync = await github.syncCardLabels(state.manifest, bundled);
-      store.updateCard(bundled.id, { labelSync });
+      if (store.getCard(bundled.id)?.column === bundled.column) store.updateCard(bundled.id, { labelSync });
     } catch (err) {
       log(state.run.id, "factory", `Bundled card label sync skipped: ${(err as Error).message}\n`, "stderr");
     }
