@@ -24,7 +24,8 @@ import type {
   RunArtifacts,
   RunMode,
   RunStatus,
-  SyncResponse
+  SyncResponse,
+  WorkerSummary
 } from "@infinite-arms/shared";
 
 export interface RunEventRecord {
@@ -177,6 +178,7 @@ export interface FactoryStore {
   enrolWorker(tokenHash: string, worker: WorkerRecord, workerTokenHash: string): boolean;
   getWorkerByTokenHash(tokenHash: string): WorkerRecord | null;
   listWorkers(): WorkerRecord[];
+  listWorkerSummaries(staleSeconds?: number): WorkerSummary[];
   heartbeatWorker(id: string, capabilities: Record<string, unknown>): WorkerRecord | null;
   revokeWorker(id: string): boolean;
   // Remote runs: pin a queued remote run to one worker under a lease. Expired or revoked leases fail the run as worker_lost.

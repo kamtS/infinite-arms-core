@@ -9,6 +9,7 @@ import type {
   ProviderId,
   RouteConfig,
   RouteRole,
+  Run,
   RunStatus
 } from "@infinite-arms/shared";
 
@@ -204,4 +205,39 @@ export function authModeLabel(mode: "subscription" | "api_key" | "demo"): string
   if (mode === "subscription") return "Subscription";
   if (mode === "api_key") return "API key";
   return "Demo";
+}
+
+function formatAgeSeconds(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  if (safe < 60) return `${safe}s ago`;
+  const minutes = Math.floor(safe / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ago`;
+}
+
+/** Plain-English summary of a remote run's worker assignment, lease state, and heartbeat age. */
+export function remoteRunSummary(run: Pick<Run, "remote" | "worker">): string | null {
+  if (!run.remote || !run.worker) return null;
+  const { workerName, leaseState, lastHeartbeatAgeSeconds, waitReason } = run.worker;
+  const name = workerName ?? "Unassigned";
+  const heartbeat = lastHeartbeatAgeSeconds === null
+    ? "no heartbeat yet"
+    : `last heartbeat ${formatAgeSeconds(lastHeartbeatAgeSeconds)}`;
+  switch (leaseState) {
+    case "unclaimed":
+      if (waitReason === "no_worker") return "Remote worker: waiting (no eligible worker online)";
+      if (waitReason === "workers_busy") return "Remote worker: waiting (eligible workers busy)";
+      return "Remote worker: waiting for a worker";
+    case "leased":
+      return `Remote worker: ${name} · leased · ${heartbeat}`;
+    case "cancelling":
+      return `Remote worker: ${name} · cancelling · ${heartbeat}`;
+    case "expired":
+      return `Remote worker: ${name} · lease expired · ${heartbeat}`;
+    case "lost":
+      return `Remote worker: ${name} · worker lost`;
+    case "finished":
+      return workerName ? `Remote worker: ${workerName}` : "Remote run";
+  }
 }

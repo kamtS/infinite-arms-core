@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isActiveRun, phaseLabel, roleLabel } from "../../web/src/copy";
+import { isActiveRun, phaseLabel, remoteRunSummary, roleLabel } from "../../web/src/copy";
 
 describe("isActiveRun", () => {
   it("treats in-flight phases as active", () => {
@@ -27,5 +27,49 @@ describe("isActiveRun", () => {
     expect(roleLabel("planner")).toBe("Planner");
     expect(roleLabel("builder")).toBe("Builder");
     expect(roleLabel("reviewer")).toBe("Critic");
+  });
+
+  it("formats remote worker lease state and heartbeat age for the drawer", () => {
+    expect(remoteRunSummary({ remote: false, worker: null })).toBeNull();
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: null, workerName: null, leaseState: "unclaimed", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: "no_worker" }
+    })).toBe("Remote worker: waiting (no eligible worker online)");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: null, workerName: null, leaseState: "unclaimed", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: "workers_busy" }
+    })).toBe("Remote worker: waiting (eligible workers busy)");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: null, workerName: null, leaseState: "unclaimed", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: null }
+    })).toBe("Remote worker: waiting for a worker");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "leased", leaseExpiresAt: "2026-01-01T00:01:30Z", lastHeartbeatAgeSeconds: 12, waitReason: null }
+    })).toBe("Remote worker: worker-a · leased · last heartbeat 12s ago");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "leased", leaseExpiresAt: "2026-01-01T00:01:30Z", lastHeartbeatAgeSeconds: null, waitReason: null }
+    })).toBe("Remote worker: worker-a · leased · no heartbeat yet");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "cancelling", leaseExpiresAt: "2026-01-01T00:01:30Z", lastHeartbeatAgeSeconds: 130, waitReason: null }
+    })).toBe("Remote worker: worker-a · cancelling · last heartbeat 2m ago");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "expired", leaseExpiresAt: "2026-01-01T00:01:30Z", lastHeartbeatAgeSeconds: 3700, waitReason: null }
+    })).toBe("Remote worker: worker-a · lease expired · last heartbeat 1h ago");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "lost", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: null }
+    })).toBe("Remote worker: worker-a · worker lost");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: "w1", workerName: "worker-a", leaseState: "finished", leaseExpiresAt: null, lastHeartbeatAgeSeconds: 5, waitReason: null }
+    })).toBe("Remote worker: worker-a");
+    expect(remoteRunSummary({
+      remote: true,
+      worker: { workerId: null, workerName: null, leaseState: "finished", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: null }
+    })).toBe("Remote run");
   });
 });

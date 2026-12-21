@@ -186,6 +186,9 @@ export class FakeStore implements FactoryStore {
   listWorkers() {
     return [];
   }
+  listWorkerSummaries() {
+    return [];
+  }
   heartbeatWorker() {
     return null;
   }

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import express, { type RequestHandler } from "express";
+import express, { type Request, type RequestHandler, type Response } from "express";
 import { isActiveRunStatus, type ArtifactName, type RunStatus } from "@infinite-arms/shared";
 import { planDigest, planScopeDigest } from "../orchestrator/artifacts.js";
 import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
@@ -8,6 +8,7 @@ import { parseVerdict } from "../orchestrator/verdict.js";
 import { redactTokens } from "../store/redact.js";
 import type { FactoryStore, Orchestrator, WorkerRecord } from "../contracts.js";
 import { FactoryHttpError } from "./errors.js";
+import { createSlidingWindowLimiter, type SlidingWindowLimiter } from "./rate-limit.js";
 import { bodyFields, invalidBody, oneOf, shaText, strings, text } from "./validation.js";
 
 const PROTOCOL = 1;
@@ -16,8 +17,30 @@ const ARTIFACT_NAMES = ["plan", "diff", "verification", "verdict", "pr_preview"]
 const PROGRESS_STATUSES = ["planning", "building", "verifying", "reviewing"] as const satisfies readonly RunStatus[];
 const RESULT_STATUSES = ["planned", "pr_ready", "failed", "blocked"] as const satisfies readonly RunStatus[];
 const ENROLMENT_MS = 15 * 60 * 1000;
+const DEFAULT_ENROL_LIMIT = 10;
+const DEFAULT_CLAIM_LIMIT = 120;
+const DEFAULT_AUTH_FAIL_LIMIT = 20;
+const DEFAULT_RATE_WINDOW_MS = 60_000;
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const token = () => randomBytes(32).toString("base64url");
+
+export interface WorkerRateLimitOptions {
+  enrolMax?: number;
+  enrolWindowMs?: number;
+  claimMax?: number;
+  claimWindowMs?: number;
+  authFailMax?: number;
+  authFailWindowMs?: number;
+}
+
+function clientIpKey(req: Request): string {
+  return `ip:${req.ip || req.socket.remoteAddress || "unknown"}`;
+}
+
+function rateLimitedError(res: Response, retryAfterSeconds: number, message: string): FactoryHttpError {
+  res.setHeader("Retry-After", String(retryAfterSeconds));
+  return new FactoryHttpError(429, "rate_limited", message);
+}
 
 function capabilities(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalidBody("Provide worker capabilities.");
@@ -35,11 +58,18 @@ function capabilities(value: unknown): Record<string, unknown> {
   return fields;
 }
 
-function requireWorker(store: FactoryStore): RequestHandler {
+function requireWorker(store: FactoryStore, authFailLimiter: SlidingWindowLimiter): RequestHandler {
   return (req, res, next) => {
+    const ip = clientIpKey(req);
+    const now = Date.now();
+    if (authFailLimiter.isLimited(ip, now)) {
+      next(rateLimitedError(res, authFailLimiter.retryAfterSeconds(ip, now), "Too many failed worker authentication attempts. Try again shortly."));
+      return;
+    }
     const match = /^Bearer\s+(\S+)\s*$/i.exec(req.get("authorization") ?? "");
     const worker = match ? store.getWorkerByTokenHash(hash(match[1]!)) : null;
     if (!worker) {
+      authFailLimiter.record(ip, now);
       next(new FactoryHttpError(401, "unauthorized", "Send a valid worker token."));
       return;
     }
@@ -48,11 +78,36 @@ function requireWorker(store: FactoryStore): RequestHandler {
   };
 }
 
-export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
+export function workerRoutes(
+  store: FactoryStore,
+  orchestrator?: Orchestrator,
+  rateLimits: WorkerRateLimitOptions = {}
+) {
   const worker = express.Router();
   const admin = express.Router();
+  const enrolLimiter = createSlidingWindowLimiter(
+    rateLimits.enrolMax ?? DEFAULT_ENROL_LIMIT,
+    rateLimits.enrolWindowMs ?? DEFAULT_RATE_WINDOW_MS
+  );
+  const claimLimiter = createSlidingWindowLimiter(
+    rateLimits.claimMax ?? DEFAULT_CLAIM_LIMIT,
+    rateLimits.claimWindowMs ?? DEFAULT_RATE_WINDOW_MS
+  );
+  const authFailLimiter = createSlidingWindowLimiter(
+    rateLimits.authFailMax ?? DEFAULT_AUTH_FAIL_LIMIT,
+    rateLimits.authFailWindowMs ?? DEFAULT_RATE_WINDOW_MS,
+    { onTableFull: "evict_oldest" }
+  );
 
   worker.post("/enrol", (req, res) => {
+    const ip = clientIpKey(req);
+    const now = Date.now();
+    if (authFailLimiter.isLimited(ip, now)) {
+      throw rateLimitedError(res, authFailLimiter.retryAfterSeconds(ip, now), "Too many failed worker authentication attempts. Try again shortly.");
+    }
+    if (!enrolLimiter.allow(ip, now)) {
+      throw rateLimitedError(res, enrolLimiter.retryAfterSeconds(ip, now), "Too many worker enrolment attempts. Try again shortly.");
+    }
     const body = bodyFields(req.body, ["token", "name", "capabilities"]);
     const enrolmentToken = text(body.token, "enrolment token");
     const name = text(body.name, "worker name").trim();
@@ -63,12 +118,13 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
     };
     const workerToken = token();
     if (!store.enrolWorker(hash(enrolmentToken), record, hash(workerToken))) {
+      authFailLimiter.record(ip, now);
       throw new FactoryHttpError(401, "invalid_enrolment", "Enrolment token is invalid or expired.");
     }
     res.status(201).json({ protocol: PROTOCOL, workerId: record.id, token: workerToken });
   });
 
-  worker.use(requireWorker(store));
+  worker.use(requireWorker(store, authFailLimiter));
   worker.post("/heartbeat", (req, res) => {
     const body = bodyFields(req.body, ["workerId", "capabilities", "activeRunIds"]);
     const caller = res.locals.worker as WorkerRecord;
@@ -85,8 +141,13 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
   });
 
   worker.post("/claim", (req, res) => {
-    bodyFields(req.body, ["workerId"]);
     const caller = res.locals.worker as WorkerRecord;
+    const claimKey = `worker:${caller.id}`;
+    const now = Date.now();
+    if (!claimLimiter.allow(claimKey, now)) {
+      throw rateLimitedError(res, claimLimiter.retryAfterSeconds(claimKey, now), "Too many claim requests. Back off and retry shortly.");
+    }
+    bodyFields(req.body, ["workerId"]);
     if (req.body?.workerId !== caller.id) throw new FactoryHttpError(403, "worker_mismatch", "Worker ID does not match token.");
     while (true) {
       const lease = store.claimRun(caller.id, LEASE_SECONDS);
@@ -338,7 +399,7 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
   });
   admin.get("/", (_req, res) => {
     store.expireLeases();
-    res.json({ workers: store.listWorkers() });
+    res.json({ workers: store.listWorkerSummaries() });
   });
   admin.post("/:id/revoke", (req, res) => {
     bodyFields(req.body, []);

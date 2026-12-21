@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type RouteConfig, type RouteRole, type Run } from "@infinite-arms/shared";
+import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type RouteConfig, type RouteRole, type Run, type RunLeaseState, type WorkerActiveRunSummary, type WorkerStatus, type WorkerSummary } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
 import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerApprovedPlanMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
@@ -69,6 +69,31 @@ function eventFromRow(row: Row): RunEventRecord {
 }
 
 const CANCEL_GRACE_SECONDS = 30;
+/** Workers without a heartbeat within this window (2x the contract's 60s idle heartbeat and above the 90s lease) are reported as stale. */
+export const WORKER_STALE_SECONDS = 120;
+
+function heartbeatAgeSeconds(iso: string | null, nowMs: number): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return null;
+  return Math.max(0, Math.floor((nowMs - parsed) / 1000));
+}
+
+function workerMaxConcurrentRuns(capabilities: Record<string, unknown>): number {
+  const raw = (capabilities.capacity as { maxConcurrentRuns?: unknown } | undefined)?.maxConcurrentRuns;
+  return typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : 0;
+}
+
+function workerStatusFromRecord(
+  worker: WorkerRecord,
+  nowMs: number,
+  staleSeconds: number
+): { status: WorkerStatus; lastHeartbeatAgeSeconds: number | null } {
+  const age = heartbeatAgeSeconds(worker.lastHeartbeatAt, nowMs);
+  if (worker.revokedAt !== null) return { status: "revoked", lastHeartbeatAgeSeconds: age };
+  if (age !== null && age <= staleSeconds) return { status: "online", lastHeartbeatAgeSeconds: age };
+  return { status: "stale", lastHeartbeatAgeSeconds: age };
+}
 
 function workerFromRow(row: Row): WorkerRecord {
   return {
@@ -363,15 +388,15 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     listRunsForCard(id, limit = 20) {
       return db.prepare("SELECT * FROM runs WHERE card_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
-        .all(id, limit).map(runFromRow);
+        .all(id, limit).map(enrichRunRow);
     },
     getRun(id) {
       const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(id);
-      return row ? runFromRow(row) : null;
+      return row ? enrichRunRow(row) : null;
     },
     getActiveRunForCard(id) {
       const row = db.prepare(`SELECT * FROM runs WHERE card_id = ? AND status IN (${activeStatusesSql})`).get(id);
-      return row ? runFromRow(row) : null;
+      return row ? enrichRunRow(row) : null;
     },
     createRun(run) {
       const row = db.prepare(`INSERT INTO runs
@@ -382,13 +407,13 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         run.branch, run.worktree, run.baseSha, run.headSha, run.prUrl, run.verdict, run.error,
         run.startedAt, run.finishedAt, run.createdAt, run.planDigest ?? null
       )!;
-      return runFromRow(row);
+      return enrichRunRow(row);
     },
     updateRun(id, patch) {
       return updateRow("runs", id, patch, {
         status: "status", baseSha: "base_sha", planDigest: "plan_digest", headSha: "head_sha", prUrl: "pr_url", verdict: "verdict",
         error: "error", startedAt: "started_at", finishedAt: "finished_at"
-      }, runFromRow);
+      }, enrichRunRow);
     },
     appendRunEvent(runId, event, data) {
       return appendEvent(runId, event, data);
@@ -454,6 +479,39 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     listWorkers() {
       return db.prepare("SELECT * FROM workers ORDER BY enrolled_at DESC").all().map(workerFromRow);
+    },
+    listWorkerSummaries(staleSeconds = WORKER_STALE_SECONDS) {
+      const nowMs = Date.now();
+      const workers = db.prepare("SELECT * FROM workers ORDER BY enrolled_at DESC").all().map(workerFromRow);
+      const activeByWorker = new Map<string, WorkerActiveRunSummary[]>();
+      const activeRows = db.prepare(`SELECT id, card_id, product_slug, status, worker_id, lease_expires_at
+        FROM runs WHERE worker_id IS NOT NULL AND status IN (${activeStatusesSql}) ORDER BY created_at, rowid`).all();
+      for (const row of activeRows) {
+        const workerId = row.worker_id as string;
+        const list = activeByWorker.get(workerId) ?? [];
+        list.push({
+          id: row.id as string,
+          cardId: row.card_id as string,
+          productSlug: row.product_slug as string,
+          status: row.status as Run["status"],
+          leaseExpiresAt: (row.lease_expires_at as string | null) ?? null
+        });
+        activeByWorker.set(workerId, list);
+      }
+      return workers.map((worker): WorkerSummary => {
+        const { status, lastHeartbeatAgeSeconds } = workerStatusFromRecord(worker, nowMs, staleSeconds);
+        const activeRuns = activeByWorker.get(worker.id) ?? [];
+        return {
+          ...worker,
+          status,
+          lastHeartbeatAgeSeconds,
+          capacity: {
+            maxConcurrentRuns: workerMaxConcurrentRuns(worker.capabilities),
+            activeRuns: activeRuns.length
+          },
+          activeRuns
+        };
+      });
     },
     heartbeatWorker(id, capabilities) {
       const row = db.prepare(`UPDATE workers SET capabilities_json = ?, last_heartbeat_at = ?
@@ -700,6 +758,66 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       db.prepare("INSERT OR IGNORE INTO label_creates VALUES (?, ?, ?)").run(slug, label, now());
     }
   };
+
+  function queuedWaitReason(run: Run, nowMs: number): "no_worker" | "workers_busy" | null {
+    const activeWorkers = db.prepare("SELECT * FROM workers WHERE revoked_at IS NULL AND last_heartbeat_at IS NOT NULL")
+      .all().map(workerFromRow);
+    if (activeWorkers.length === 0) return "no_worker";
+    const heldRows = db.prepare(`SELECT worker_id, COUNT(*) AS n FROM runs
+      WHERE worker_id IS NOT NULL AND status IN (${activeStatusesSql}) GROUP BY worker_id`).all();
+    const heldByWorker = new Map<string, number>();
+    for (const row of heldRows) heldByWorker.set(row.worker_id as string, Number(row.n));
+    let eligibleOnline = false;
+    for (const worker of activeWorkers) {
+      const age = heartbeatAgeSeconds(worker.lastHeartbeatAt, nowMs);
+      if (age === null || age > WORKER_STALE_SECONDS) continue;
+      const max = workerMaxConcurrentRuns(worker.capabilities);
+      if (max < 1) continue;
+      if (!workerSupportsRun(worker.capabilities, run.productSlug, run.mode, run.route)) continue;
+      eligibleOnline = true;
+      const held = heldByWorker.get(worker.id) ?? 0;
+      if (held < max) return null;
+    }
+    return eligibleOnline ? "workers_busy" : "no_worker";
+  }
+
+  function enrichRunRow(row: Row): Run {
+    const run = runFromRow(row);
+    if (!row.remote) return run;
+    const nowMs = Date.now();
+    const workerId = (row.worker_id as string | null) ?? null;
+    const workerRow = workerId
+      ? db.prepare("SELECT name, last_heartbeat_at FROM workers WHERE id = ?").get(workerId)
+      : undefined;
+    const leaseExpiresAt = (row.lease_expires_at as string | null) ?? null;
+    let leaseState: RunLeaseState;
+    if (!activeStatuses.has(run.status)) {
+      leaseState = run.error === "worker_lost" ? "lost" : "finished";
+    } else if (!workerId) {
+      leaseState = "unclaimed";
+    } else if (row.cancel_requested_at !== null) {
+      leaseState = "cancelling";
+    } else if (leaseExpiresAt !== null && Date.parse(leaseExpiresAt) <= nowMs) {
+      leaseState = "expired";
+    } else {
+      leaseState = "leased";
+    }
+    const waitReason = run.status === "queued" && !workerId
+      ? queuedWaitReason(run, nowMs)
+      : null;
+    return {
+      ...run,
+      remote: true,
+      worker: {
+        workerId,
+        workerName: (workerRow?.name as string | null) ?? null,
+        leaseState,
+        leaseExpiresAt,
+        lastHeartbeatAgeSeconds: heartbeatAgeSeconds((workerRow?.last_heartbeat_at as string | null) ?? null, nowMs),
+        waitReason
+      }
+    };
+  }
 
   function appendEvent(runId: string, event: RunEventRecord["event"], data: Record<string, unknown>): RunEventRecord {
     const row = db.prepare(`INSERT INTO run_events (run_id, seq, event, data_json, created_at)
