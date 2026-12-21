@@ -45,6 +45,7 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, worke
   }));
 
   router.get("/runs/:runId", (req, res) => {
+    if (workersEnabled) store.expireLeases();
     const run = needRun(req.params.runId);
     res.json({ run, artifacts: orchestrator.getRunArtifacts(run.id) });
   });
@@ -81,13 +82,15 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, worke
     const run = needRun(req.params.runId);
     const header = req.get("Last-Event-ID") ?? "";
     const cursor = /^\d+$/.test(header) && Number.isSafeInteger(Number(header)) ? Number(header) : 0;
-    streamRun(store, orchestrator, run.id, cursor, res);
+    streamRun(store, orchestrator, run.id, cursor, res, workersEnabled);
   });
 
   return router;
 }
 
-function streamRun(store: FactoryStore, orchestrator: Orchestrator, runId: string, cursor: number, res: Response): void {
+function streamRun(
+  store: FactoryStore, orchestrator: Orchestrator, runId: string, cursor: number, res: Response, workersEnabled = false
+): void {
   res.set({
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache",
@@ -133,6 +136,7 @@ function streamRun(store: FactoryStore, orchestrator: Orchestrator, runId: strin
   // this orchestrator's subscription. Read status first so completion cannot
   // race ahead of the last persisted events.
   function catchUp(afterSeq: number) {
+    if (workersEnabled) store.expireLeases();
     const run = store.getRun(runId);
     if (!run) return finish();
     for (const entry of store.listRunEvents(runId, afterSeq)) send(entry);

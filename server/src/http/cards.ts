@@ -12,12 +12,13 @@ import { bodyFields, invalidBody, oneOf, strings, text, validateRoute } from "./
 const MAX_BUNDLE_CANDIDATES = 100;
 
 export function cardRoutes(
-  store: FactoryStore, github: GithubGateway, orchestrator: Orchestrator, providers: ProviderRegistry
+  store: FactoryStore, github: GithubGateway, orchestrator: Orchestrator, providers: ProviderRegistry, workersEnabled = false
 ): Router {
   const api = Router();
   const product = (slug: string) => store.getProduct(slug) ?? notFound("Product");
   const card = (id: string) => store.getCard(id) ?? notFound("Card");
   const board = (slug: string, id: string) => store.getBoard(slug, id) ?? notFound("Board");
+  const sweep = () => { if (workersEnabled) store.expireLeases(); };
   const publishing = new Map<string, Promise<Card>>();
 
   function hasPlan(current: Card): boolean {
@@ -97,6 +98,7 @@ export function cardRoutes(
     product(slug);
     const id = req.query.board === undefined ? undefined : text(req.query.board, "board");
     if (id) board(slug, id);
+    sweep();
     res.json({ cards: store.listCards(slug, id) });
   });
 
@@ -179,6 +181,7 @@ export function cardRoutes(
   });
 
   api.get("/cards/:cardId", (req, res) => {
+    sweep();
     const current = card(req.params.cardId);
     res.json({ card: current, runs: store.listRunsForCard(current.id, 20) });
   });
@@ -195,6 +198,7 @@ export function cardRoutes(
     }
     // Check and apply the exact same snapshot, even when the daemon shares our database.
     const { current, manifest, next } = store.transaction(() => {
+      sweep();
       const current = card(req.params.cardId);
       const { manifest } = product(current.productSlug);
       const patch = parsePatch(current, body, manifest, route);
@@ -273,6 +277,7 @@ export function cardRoutes(
     const grantedBy = text(body.grantedBy, "name").trim();
     if (grantedBy.length > 120) invalidBody("Enter a name of 120 characters or fewer.");
     const updated = store.transaction(() => {
+      sweep();
       const current = card(req.params.cardId);
       const { manifest } = product(current.productSlug);
       const active = store.getActiveRunForCard(current.id);
@@ -302,6 +307,7 @@ export function cardRoutes(
   api.delete("/cards/:cardId/size-exception", (req, res) => {
     bodyFields(req.body ?? {}, []);
     const updated = store.transaction(() => {
+      sweep();
       const current = card(req.params.cardId);
       if (!current.sizeException) throw new FactoryHttpError(409, "size_exception_missing", "This card has no size exception.");
       const active = store.getActiveRunForCard(current.id);

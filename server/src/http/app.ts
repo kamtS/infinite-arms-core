@@ -102,6 +102,7 @@ export function createHttp({
     next();
   });
   const workers = workersEnabled ? workerRoutes(store, orchestrator) : null;
+  if (workersEnabled) store.expireLeases();
   if (workers) api.use("/worker/v1", express.json({ limit: "256kb" }), workers.worker);
   if (remote) api.use(requireBearer(remote));
   api.use(express.json({ limit: "256kb" }));
@@ -169,6 +170,7 @@ export function createHttp({
     let updatedCards = 0;
     let skippedActiveCards = 0;
     store.transaction(() => {
+      if (workersEnabled) store.expireLeases();
       if (body.applyToIdleCards) {
         for (const existing of store.listCards(slug)) {
           if (existing.column === "done") continue;
@@ -259,7 +261,7 @@ export function createHttp({
     res.json(await digest.send(manifest, cadence));
   }));
 
-  api.use(cardRoutes(store, github, orchestrator, providers));
+  api.use(cardRoutes(store, github, orchestrator, providers, workersEnabled));
   api.use(runRoutes(store, orchestrator, workersEnabled));
   api.use(supportRoutes(store, github, persist, allowDemoRoute, supportIntake));
   api.use(() => notFound("Endpoint"));

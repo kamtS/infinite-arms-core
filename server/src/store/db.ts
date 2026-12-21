@@ -688,6 +688,12 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         AND status IN (${activeStatusesSql}) ORDER BY created_at, rowid`).all(workerId).map((row) => row.id as string);
     },
     expireLeases() {
+      if (!inTransaction) {
+        const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
+        const due = db.prepare(`SELECT 1 FROM runs WHERE worker_id IS NOT NULL AND status IN (${activeStatusesSql})
+          AND (cancel_requested_at <= ? OR lease_expires_at <= ?) LIMIT 1`).get(cutoff, now());
+        if (!due) return 0;
+      }
       return transaction(sweepLeases);
     },
     recordLabelCreate(slug, label) {
