@@ -89,10 +89,15 @@ export function workerRoutes(store: FactoryStore) {
       return;
     }
     const { run } = lease;
+    const card = store.getCard(run.cardId)!;
+    const manifest = store.getProduct(run.productSlug)!.manifest;
     res.json({
       protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
       mode: run.mode, dryRun: run.dryRun, branch: run.branch,
-      product: { slug: run.productSlug, baseSha: run.baseSha }, cardId: run.cardId, route: run.route
+      product: { slug: run.productSlug, baseSha: run.baseSha },
+      card: { id: card.id, kind: card.kind, title: card.title, body: card.body, paths: card.paths },
+      route: run.route,
+      rules: { protected: manifest.rules.protected, denyCommands: manifest.rules.denyCommands, verify: manifest.verify }
     });
   });
 

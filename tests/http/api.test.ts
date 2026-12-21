@@ -117,6 +117,11 @@ describe("Infinite Arms API", () => {
   };
 
   it("hands one remote run to exactly one of two competing workers", async () => {
+    store.upsertProduct({
+      ...manifest,
+      rules: { ...manifest.rules, denyCommands: ["rm -rf"], protected: [{ glob: ".env*", action: "deny", reason: "Secrets" }] },
+      verify: [{ id: "check", when: ["**/*"], cwd: ".", commands: ["npm test"] }]
+    });
     const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
     const enrol = async (name: string, capabilities: object = fullWorkerCapabilities) => {
       const enrolment = await remoteClient.post("/api/workers/enrolments")
@@ -131,7 +136,8 @@ describe("Infinite Arms API", () => {
     ];
     store.createCard({
       id: "remote-card", productSlug: "work", boardId: "global", column: "ready", priority: "none",
-      kind: "bug", title: "Remote", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
+      kind: "bug", title: "Remote", body: "Fix the checkout", paths: ["src/"], issue: null,
+      route: manifest.route, labelSync: "not-applicable"
     });
     store.createRun({
       id: "remote-run", cardId: "remote-card", productSlug: "work", mode: "full", dryRun: true,
@@ -148,8 +154,16 @@ describe("Infinite Arms API", () => {
     const results = await Promise.all([claim(a), claim(b)]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 204]);
     const won = results.find((r) => r.status === 200)!.body;
-    expect(won).toMatchObject({ runId: "remote-run", leaseId: expect.any(String), product: { baseSha: "base" } });
+    expect(won).toMatchObject({
+      runId: "remote-run", leaseId: expect.any(String), product: { slug: "work", baseSha: "base" },
+      card: { id: "remote-card", kind: "bug", title: "Remote", body: "Fix the checkout", paths: ["src/"] },
+      rules: {
+        protected: [{ glob: ".env*", action: "deny", reason: "Secrets" }], denyCommands: ["rm -rf"],
+        verify: [{ id: "check", when: ["**/*"], cwd: ".", commands: ["npm test"] }]
+      }
+    });
     expect(JSON.stringify(won)).not.toContain(a.token);
+    expect(JSON.stringify(won)).not.toContain(manifest.product.checkout);
   });
 
   it("accepts leased progress and exactly one fresh result, and rejects stale ones", async () => {
