@@ -475,9 +475,10 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         if (seq <= lastSeq) return { outcome: "duplicate" as const, lastSeq };
         if (seq !== lastSeq + 1) return { outcome: "seq_gap" as const, lastSeq };
         for (const data of events) this.appendRunEvent(runId, "log", data);
-        if (status) this.appendRunEvent(runId, "phase", { status });
-        db.prepare(`UPDATE runs SET progress_seq = ?, lease_expires_at = ?${status ? ", status = ?" : ""} WHERE id = ?`)
-          .run(...[seq, new Date(Date.now() + leaseSeconds * 1000).toISOString(), ...(status ? [status] : []), runId]);
+        const nextStatus = row.cancel_requested_at ? null : status;
+        if (nextStatus) this.appendRunEvent(runId, "phase", { status: nextStatus });
+        db.prepare(`UPDATE runs SET progress_seq = ?, lease_expires_at = ?${nextStatus ? ", status = ?" : ""} WHERE id = ?`)
+          .run(...[seq, new Date(Date.now() + leaseSeconds * 1000).toISOString(), ...(nextStatus ? [nextStatus] : []), runId]);
         return { outcome: "accepted" as const, lastSeq: seq };
       });
     },
