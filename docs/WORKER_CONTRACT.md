@@ -180,7 +180,7 @@ The board shows per run: worker name, lease state, last heartbeat age and phase.
 
 ## Backup, restore and rollback
 
-Specified in the cutover plan (separate ticket). The contract requires that the coordinator store contains everything needed to restore: the worker registry (token hashes only), runs, leases, events and artifacts. Workers hold no coordinator state beyond their token and local worktrees, so restoring the coordinator and re-pointing workers is enough. Rolling back to a single host means disabling `workers.enabled`. Existing local-run behaviour is unchanged.
+Operator backup, restore, host-migration, and rollback-to-single-host procedures are documented in [docs/SELF_HOSTING.md](SELF_HOSTING.md#5-data-backups-restore--rollback). The coordinator store contains everything needed to restore: the worker registry (token hashes only), runs, leases, events and artifacts. Workers hold no authoritative coordinator state beyond their local token and worktrees, so restoring the coordinator and re-pointing workers is enough. Rolling back to a single host means stopping remote workers and leaving `INFINITE_ARMS_WORKERS_ENABLED` unset. Existing local-run behaviour is unchanged.
 
 ## Test matrix the implementation must pass
 

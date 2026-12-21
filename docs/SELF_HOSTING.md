@@ -165,14 +165,52 @@ Preview a digest locally without sending email:
 npm run infinite-arms -- digest <product-slug> --cadence daily --out /tmp/digest.html
 ```
 
-## 5. Data & Backups
+## 5. Data, Backups, Restore & Rollback
 
-All runtime state lives under `./data`:
+All authoritative coordinator state lives under `./data` and `./configs`:
 
-- `data/factory.sqlite` — live products, cards, run history, activity log, digest outbox
+- `data/factory.sqlite` — live products, cards, run history, worker registry (token hashes only), leases, activity log, digest outbox
 - `data/factory.demo.sqlite` and `data/demo-configs/` — demo state and product changes
 - `data/runs/<runId>/` — Plan Cards, diffs, verification logs, critic verdicts, PR previews
+- `configs/*.factory.config.json` — product manifests (never commit these or `data/`)
 
-If you set `FACTORY_DB` explicitly, it overrides the default database path. Use distinct paths for live and demo processes.
+If you set `FACTORY_DB` explicitly, it overrides the default database path. Use distinct paths for live and demo processes. Remote workers hold no authoritative board state — only their local product checkouts, ephemeral worktrees, and worker credentials in that machine's secret store.
 
-Back up `configs/*.factory.config.json` and `data/factory.sqlite` regularly. Never commit `data/` or `configs/*.factory.config.json` to version control.
+### Backup
+
+1. Pause any scheduled `daemon` job and stop the coordinator server (or run an online SQLite backup if you keep the server running):
+
+```bash
+BACKUP_DIR="../infinite-arms-backups"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$BACKUP_DIR"
+
+# Consistent SQLite snapshot without stopping the coordinator
+sqlite3 data/factory.sqlite ".backup '${BACKUP_DIR}/factory-${STAMP}.sqlite'"
+
+# Archive configs and run artifacts alongside the SQLite snapshot
+tar -czf "${BACKUP_DIR}/infinite-arms-state-${STAMP}.tar.gz" \
+  configs data/runs
+```
+
+2. Store the backup archive and database snapshot in encrypted off-host storage. Keep bearer tokens and worker tokens in your secret manager rather than inside the backup archive.
+
+### Restore (Coordinator Recovery or Host Migration)
+
+1. Stop any running coordinator process and disable scheduled `daemon` / sync timers on the old host so only **one** coordinator and **one** scheduler/sync operator ever write to the board.
+2. Restore `configs/*.factory.config.json`, `data/factory.sqlite` (remove stale `-wal` / `-shm` sidecar files from an older copy before replacing the database), and `data/runs/` onto the target host.
+3. Start the coordinator with the same private network binding (`INFINITE_ARMS_ALLOW_REMOTE=1`, `INFINITE_ARMS_API_TOKEN`, and `INFINITE_ARMS_WORKERS_ENABLED=1` when using remote workers).
+4. Verify coordinator health and restored state:
+   - `GET /api/health` returns `{ "ok": true, "mode": "live" }`.
+   - `GET /api/products` and `GET /api/workers` return the expected products and enrolled workers.
+5. **In-flight leases across restart or restore:** On startup, the coordinator automatically sweeps any remote run whose lease expired during downtime to `failed` (`worker_lost`). Valid leases resume seamlessly as workers reconnect and retry; failed runs require explicit human review/re-approval before requeuing as a new run ID.
+6. Point each worker's `INFINITE_ARMS_COORDINATOR_URL` at the restored coordinator over the private network. Existing worker tokens continue working because their hashes live in `data/factory.sqlite`; if a host was compromised or rotated, revoke the old worker via `POST /api/workers/:id/revoke` and enrol a fresh token.
+
+### Rollback to Single-Host Mode
+
+If a remote-worker pilot or migration needs to be rolled back to a single workstation:
+
+1. Drain active remote runs (wait for them to finish or cancel them with `POST /api/runs/:id/cancel`) and stop every remote worker process (`SIGINT`/`SIGTERM`, which cleans up in-flight worktrees).
+2. Back up the coordinator's `data/factory.sqlite`, `data/runs/`, and `configs/` before stopping the remote coordinator.
+3. On the single-host workstation, restore `data/factory.sqlite` and `data/runs/`, ensure `configs/*.factory.config.json` point `product.checkout` to that machine's local clones, and confirm local CLI runners are signed in (`npm run infinite-arms -- doctor`).
+4. Leave `INFINITE_ARMS_WORKERS_ENABLED` unset (or `0`) and start the local server (`npm run dev` or `npm run dev:headless`). All cards, plans, run history, and artifacts remain intact, and runs execute locally again with zero schema downgrade required. If a product's `product.checkout` path changed between hosts, generate and approve a fresh Plan Card before the next gated build (plan digests bind to the configured checkout path).

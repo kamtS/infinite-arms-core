@@ -44,6 +44,8 @@ const DEFAULT_POLL_MS = 2_000;
 const DEFAULT_CONTROL_POLL_MS = 5_000;
 const DEFAULT_PROGRESS_FLUSH_MS = 250;
 const DEFAULT_RESULT_RETRY_DELAY_MS = 250;
+const MAX_RETRY_ATTEMPTS = 8;
+const MAX_RETRY_DELAY_MS = 5_000;
 const MAX_PROGRESS_BATCH = 200;
 const MAX_EVENT_CHARS = 8_000;
 const MAX_PROGRESS_BYTES = 128_000;
@@ -131,6 +133,13 @@ class ShutdownError extends Error {
   }
 }
 
+class TransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TransportError";
+  }
+}
+
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
@@ -167,6 +176,14 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function isLeaseOrAuthLost(error: unknown): boolean {
   return error instanceof WorkerApiError && (error.leaseLost || error.status === 401);
+}
+
+function isRetryableTransportError(error: unknown): boolean {
+  return !(error instanceof WorkerApiError) || error.status >= 500;
+}
+
+function retryBackoffMs(baseDelayMs: number, attempt: number): number {
+  return Math.min(MAX_RETRY_DELAY_MS, baseDelayMs * (2 ** attempt));
 }
 
 function isSafeBranch(branch: string): boolean {
@@ -297,7 +314,8 @@ class RunReporter {
     private readonly leaseId: string,
     private readonly env: NodeJS.ProcessEnv | undefined,
     private readonly progressFlushMs: number,
-    private readonly controlPollMs: number
+    private readonly controlPollMs: number,
+    private readonly retryDelayMs: number
   ) {
     this.clean = (text: string) => sanitizeOutput(text, this.env);
     if (this.controlPollMs > 0) this.scheduleControl();
@@ -461,15 +479,23 @@ class RunReporter {
   async uploadArtifact(name: ArtifactName, content: string): Promise<void> {
     this.checkActive();
     const bounded = truncateUtf8(this.clean(content), MAX_ARTIFACT_BYTES, "\n…[artifact truncated]");
-    try {
-      const res = await this.client.uploadArtifact(this.runId, this.leaseId, name, bounded);
-      if (res.cancel) this.abortAsCancelled();
-    } catch (error) {
-      if (isLeaseOrAuthLost(error)) {
-        this.abortAsLeaseLost();
-        throw new LeaseLostError();
+    for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt += 1) {
+      this.checkActive();
+      try {
+        const res = await this.client.uploadArtifact(this.runId, this.leaseId, name, bounded);
+        if (res.cancel) this.abortAsCancelled();
+        break;
+      } catch (error) {
+        if (isLeaseOrAuthLost(error)) {
+          this.abortAsLeaseLost();
+          throw new LeaseLostError();
+        }
+        if (!isRetryableTransportError(error)) throw error;
+        if (attempt === MAX_RETRY_ATTEMPTS - 1) {
+          throw new TransportError(error instanceof Error ? error.message : String(error));
+        }
+        await sleep(retryBackoffMs(this.retryDelayMs, attempt), this.signal);
       }
-      throw error;
     }
     this.checkActive();
   }
@@ -511,20 +537,18 @@ async function submitResult(
   runId: string,
   leaseId: string,
   result: WorkerResult,
-  retryDelayMs: number
+  retryDelayMs: number,
+  shutdownSignal?: AbortSignal
 ): Promise<{ delivery: "accepted"; status: RunStatus } | { delivery: "lease_lost" | "stale_result" }> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt += 1) {
     try {
       const res = await client.result(runId, leaseId, result);
       return { delivery: "accepted", status: res.status };
     } catch (error) {
       if (isLeaseOrAuthLost(error)) return { delivery: "lease_lost" };
-      if (error instanceof WorkerApiError) {
-        if (error.code === "stale_result") return { delivery: "stale_result" };
-        throw error;
-      }
-      if (attempt === 2) throw error;
-      await sleep(retryDelayMs * (attempt + 1));
+      if (error instanceof WorkerApiError && error.code === "stale_result") return { delivery: "stale_result" };
+      if (!isRetryableTransportError(error) || attempt === MAX_RETRY_ATTEMPTS - 1 || shutdownSignal?.aborted) throw error;
+      await sleep(retryBackoffMs(retryDelayMs, attempt), shutdownSignal);
     }
   }
   return { delivery: "stale_result" };
@@ -534,7 +558,8 @@ type PhaseOutcome =
   | { kind: "done"; status: TerminalStatus; error: string | null }
   | { kind: "cancelled" }
   | { kind: "lease_lost" }
-  | { kind: "shutdown" };
+  | { kind: "shutdown" }
+  | { kind: "unreachable"; error: string };
 
 /**
  * Execute one claimed assignment in an isolated local worktree using local providers,
@@ -552,7 +577,8 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
     assignment.leaseId,
     env,
     options.progressFlushMs ?? DEFAULT_PROGRESS_FLUSH_MS,
-    options.controlPollMs ?? DEFAULT_CONTROL_POLL_MS
+    options.controlPollMs ?? DEFAULT_CONTROL_POLL_MS,
+    retryDelayMs
   );
   const onExternalAbort = () => {
     const reason = options.signal?.reason;
@@ -835,6 +861,7 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       if (reporter.leaseLost || error instanceof LeaseLostError) return { kind: "lease_lost" };
       if (reporter.shutdown || error instanceof ShutdownError) return { kind: "shutdown" };
       if (reporter.cancelled || error instanceof CancelledError) return { kind: "cancelled" };
+      if (error instanceof TransportError) return { kind: "unreachable", error: error.message };
       await reporter.flush().catch(() => undefined);
       if (reporter.leaseLost) return { kind: "lease_lost" };
       if (reporter.shutdown) return { kind: "shutdown" };
@@ -857,7 +884,10 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       approvedPlanSha256: assignment.approvedPlan?.sha256 ?? null,
       ...(changed.length > 0 ? { changed } : {})
     };
-    const res = await submitResult(client, assignment.runId, assignment.leaseId, payload, retryDelayMs);
+    const shutdownSignal = options.signal?.reason === "shutdown" || !options.signal?.aborted
+      ? options.signal
+      : undefined;
+    const res = await submitResult(client, assignment.runId, assignment.leaseId, payload, retryDelayMs, shutdownSignal);
     if (res.delivery !== "accepted") {
       cleanupWorktree = true;
       if (res.delivery === "lease_lost") {
@@ -900,6 +930,12 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       cleanupWorktree = true;
       return { runId: assignment.runId, outcome: "aborted", status: null };
     }
+    if (phaseOutcome.kind === "unreachable") {
+      // Do not actively fail a leased run when the coordinator was temporarily unreachable;
+      // discard the local worktree and let the coordinator expire the lease cleanly.
+      cleanupWorktree = true;
+      return { runId: assignment.runId, outcome: "stale_result", status: null, error: clean(phaseOutcome.error) };
+    }
     if (phaseOutcome.kind === "cancelled") {
       cleanupWorktree = true;
       try {
@@ -931,6 +967,7 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
         }
       }
       const msg = reportError instanceof Error ? reportError.message : String(reportError);
+      cleanupWorktree = true;
       return { runId: assignment.runId, outcome: "stale_result", status: null, error: clean(msg) };
     }
   } finally {

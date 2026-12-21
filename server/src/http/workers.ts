@@ -336,7 +336,10 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
     store.createWorkerEnrolment(hash(enrolmentToken), expiresAt);
     res.status(201).json({ protocol: PROTOCOL, token: enrolmentToken, expiresAt });
   });
-  admin.get("/", (_req, res) => res.json({ workers: store.listWorkers() }));
+  admin.get("/", (_req, res) => {
+    store.expireLeases();
+    res.json({ workers: store.listWorkers() });
+  });
   admin.post("/:id/revoke", (req, res) => {
     bodyFields(req.body, []);
     if (!store.revokeWorker(req.params.id)) throw new FactoryHttpError(404, "worker_not_found", "Active worker not found.");
