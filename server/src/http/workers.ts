@@ -147,6 +147,7 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
             : approvedPlan
               ? ["building", "verifying", "reviewing"]
               : ["planning", "building", "verifying", "reviewing"];
+      const boardVerify = store.getBoard(card.productSlug, card.boardId)?.verify ?? [];
       res.json({
         protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
         mode: run.mode, dryRun: run.dryRun, branch: run.branch, phases,
@@ -154,7 +155,13 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
         card: { id: card.id, boardId: card.boardId, kind: card.kind, title: card.title, body: card.body, paths: card.paths },
         approvedPlan,
         route: run.route,
-        rules: { protected: manifest.rules.protected, denyCommands: manifest.rules.denyCommands, verify: manifest.verify }
+        rules: {
+          protected: manifest.rules.protected,
+          denyCommands: manifest.rules.denyCommands,
+          verify: manifest.verify,
+          boardVerify,
+          ...(manifest.rules.maxPlanSize ? { maxPlanSize: manifest.rules.maxPlanSize } : {})
+        }
       });
       return;
     }
@@ -266,6 +273,12 @@ export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
             }
             if (product.manifest.rules.requirePlanApproval && !lease?.approvedPlan) {
               throw new FactoryHttpError(409, "plan_approval_required", "Plan approval is required before reporting pr_ready.");
+            }
+            if (!lease?.approvedPlan && orchestrator) {
+              const planText = orchestrator.readArtifact(req.params.id, "plan");
+              if (planText?.trim() && planBlocksWork(planText, product.manifest.rules)) {
+                throw new FactoryHttpError(409, "plan_too_large", planScopeBlockReason(product.manifest.rules));
+              }
             }
           }
           if (lease?.approvedPlan && card && product) {

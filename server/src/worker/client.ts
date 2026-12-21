@@ -1,8 +1,18 @@
-import type { ArtifactName, RunStatus } from "@infinite-arms/shared";
+import type {
+  ArtifactName,
+  CardKind,
+  MaxPlanSize,
+  ProtectedRule,
+  RouteConfig,
+  RunStatus,
+  VerifyProfile
+} from "@infinite-arms/shared";
 import { sanitizeOutput } from "../redact.js";
 
 const PROTOCOL = 1;
 const TIMEOUT_MS = 30_000;
+
+export type WorkerPhase = "planning" | "building" | "verifying" | "reviewing";
 
 export interface WorkerAssignment {
   runId: string;
@@ -11,12 +21,18 @@ export interface WorkerAssignment {
   mode: "full" | "plan" | "build";
   dryRun: boolean;
   branch: string;
-  phases: string[];
+  phases: WorkerPhase[];
   product: { slug: string; baseRef: string; baseSha: string };
-  card: { id: string; boardId: string; kind: string; title: string; body: string; paths: string[] };
+  card: { id: string; boardId: string; kind: CardKind; title: string; body: string; paths: string[] };
   approvedPlan: { runId: string; sha256: string; content: string } | null;
-  route: unknown;
-  rules: { protected: unknown[]; denyCommands: string[]; verify: unknown[] };
+  route: RouteConfig;
+  rules: {
+    protected: ProtectedRule[];
+    denyCommands: string[];
+    verify: VerifyProfile[];
+    boardVerify?: string[];
+    maxPlanSize?: MaxPlanSize;
+  };
 }
 
 export interface WorkerEvent { role: string; stream: string; text: string; at?: string }
@@ -49,14 +65,21 @@ export interface WorkerClientOptions {
 }
 
 async function call<T>(
-  options: WorkerClientOptions, method: "GET" | "POST", path: string, token: string | null, body?: object
+  options: WorkerClientOptions,
+  method: "GET" | "POST",
+  path: string,
+  token: string | null,
+  body?: object,
+  signal?: AbortSignal
 ): Promise<T | null> {
   const doFetch = options.fetch ?? fetch;
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const combinedSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const response = await doFetch(new URL(`/api/worker/v1${path}`, options.baseUrl), {
     method,
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(TIMEOUT_MS)
+    signal: combinedSignal
   });
   if (response.status === 204) return null;
   const payload = await response.json().catch(() => ({})) as Record<string, any>;
@@ -92,7 +115,7 @@ export function createWorkerClient(options: WorkerClientOptions, workerId: strin
         options, "POST", "/heartbeat", token, { workerId, capabilities: { protocol: PROTOCOL, ...capabilities }, activeRunIds }
       ).then((out) => out!),
     /** Returns one assignment, or null when no run is available for this worker. */
-    claim: () => call<WorkerAssignment>(options, "POST", "/claim", token, { workerId }),
+    claim: (signal?: AbortSignal) => call<WorkerAssignment>(options, "POST", "/claim", token, { workerId }, signal),
     control: (runId: string, leaseId: string) =>
       call<{ cancel: boolean; leaseExpiresAt: string }>(
         options, "GET", `${run(runId)}/control?leaseId=${encodeURIComponent(leaseId)}`, token
