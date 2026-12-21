@@ -37,10 +37,12 @@ export function reserveRun(deps: ReservationDeps, cardId: string, options: Start
     const manifest = store.getProduct(card.productSlug)?.manifest;
     if (!manifest) throw new OrchestratorError(`Product ${card.productSlug} not found`, "product_not_found", 404);
 
+    store.expireLeases();
     const stale = store.getActiveRunForCard(cardId);
     if (stale) {
+      const lease = store.getRunLease(stale.id);
       const lastSeen = store.lastRunEventAt(stale.id) ?? stale.startedAt ?? stale.createdAt;
-      if (deps.isLocal(stale.id) || !(Date.now() - Date.parse(lastSeen) > staleAfterMs)) {
+      if (lease?.remote || deps.isLocal(stale.id) || !(Date.now() - Date.parse(lastSeen) > staleAfterMs)) {
         throw new OrchestratorError(`Run ${stale.id} is already in progress for this card.`, "run_in_progress", 409);
       }
       const error = "Interrupted: the run stopped reporting (the factory probably restarted).";

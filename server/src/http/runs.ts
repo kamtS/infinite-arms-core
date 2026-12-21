@@ -64,6 +64,9 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, worke
       res.status(remote === "cancelled" ? 200 : 202).json({ run: needRun(run.id) });
       return;
     }
+    if (remote === "not_active") {
+      throw new FactoryHttpError(409, "run_not_active", "This run has already finished.");
+    }
     if (!orchestrator.cancelRun(run.id)) {
       throw new FactoryHttpError(409, "run_not_local", "Cancel this run from the process that started it.");
     }

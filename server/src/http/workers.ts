@@ -72,7 +72,10 @@ export function workerRoutes(store: FactoryStore) {
       !body.activeRunIds.every((id) => typeof id === "string"))) invalidBody("activeRunIds must be strings.");
     const updated = store.heartbeatWorker(caller.id, capabilities(body.capabilities));
     if (!updated) throw new FactoryHttpError(401, "unauthorized", "Worker has been revoked.");
-    store.extendLeases(caller.id, LEASE_SECONDS);
+    store.transaction(() => {
+      store.expireLeases();
+      store.extendLeases(caller.id, LEASE_SECONDS);
+    });
     res.json({ protocol: PROTOCOL, lastHeartbeatAt: updated.lastHeartbeatAt, cancelRunIds: store.listCancelRequests(caller.id) });
   });
 

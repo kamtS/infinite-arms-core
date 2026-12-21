@@ -176,6 +176,47 @@ export class FakeStore implements FactoryStore {
     return null;
   }
   saveIdempotency(): void {}
+  createWorkerEnrolment(): void {}
+  enrolWorker() {
+    return false;
+  }
+  getWorkerByTokenHash() {
+    return null;
+  }
+  listWorkers() {
+    return [];
+  }
+  heartbeatWorker() {
+    return null;
+  }
+  revokeWorker() {
+    return false;
+  }
+  markRunRemote() {
+    return false;
+  }
+  claimRun() {
+    return null;
+  }
+  extendLeases(): void {}
+  getRunLease() {
+    return null;
+  }
+  requestRunCancel() {
+    return "not_remote" as const;
+  }
+  listCancelRequests() {
+    return [];
+  }
+  expireLeases() {
+    return 0;
+  }
+  recordWorkerProgress() {
+    return { outcome: "lease_lost" as const, lastSeq: 0 };
+  }
+  recordWorkerResult() {
+    return "stale_result" as const;
+  }
 }
 
 export function fakeGithub(mode: "demo" | "live", openPrs = 0): GithubGateway & { openPrs: number; syncedCards: Array<{ id: string; column: string }> } {

@@ -181,7 +181,7 @@ export interface FactoryStore {
   markRunRemote(runId: string): boolean;
   claimRun(workerId: string, leaseSeconds: number): RunLease | null;
   extendLeases(workerId: string, leaseSeconds: number): void;
-  getRunLease(runId: string): { workerId: string | null; leaseId: string | null; leaseExpiresAt: string | null } | null;
+  getRunLease(runId: string): { remote: boolean; workerId: string | null; leaseId: string | null; leaseExpiresAt: string | null } | null;
   /** Cancels an unclaimed remote run at once, or flags a leased one for its worker to stop within the grace period. */
   requestRunCancel(runId: string): "cancelled" | "requested" | "not_remote" | "not_active";
   listCancelRequests(workerId: string): string[];

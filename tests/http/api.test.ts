@@ -104,19 +104,31 @@ describe("Infinite Arms API", () => {
       .send({ workerId: enrolled.body.workerId, capabilities }).expect(401);
   });
 
+  const fullWorkerCapabilities = {
+    protocol: 1,
+    providers: [
+      { provider: "claude", ready: true },
+      { provider: "codex", ready: true },
+      { provider: "tfcode", ready: true }
+    ],
+    roles: ["planner", "builder", "reviewer"],
+    products: [{ slug: "work", checkoutPresent: true }],
+    capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
+  };
+
   it("hands one remote run to exactly one of two competing workers", async () => {
     const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
-    const capabilities = {
-      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
-      capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
-    };
-    const enrol = async (name: string) => {
+    const enrol = async (name: string, capabilities: object = fullWorkerCapabilities) => {
       const enrolment = await remoteClient.post("/api/workers/enrolments")
         .set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
       return (await remoteClient.post("/api/worker/v1/enrol")
         .send({ token: enrolment.body.token, name, capabilities }).expect(201)).body;
     };
-    const [a, b] = [await enrol("a"), await enrol("b")];
+    const [a, b, partial] = [
+      await enrol("a"),
+      await enrol("b"),
+      await enrol("partial", { ...fullWorkerCapabilities, roles: ["planner"] })
+    ];
     store.createCard({
       id: "remote-card", productSlug: "work", boardId: "global", column: "ready", priority: "none",
       kind: "bug", title: "Remote", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
@@ -131,6 +143,7 @@ describe("Infinite Arms API", () => {
       .set("Authorization", `Bearer ${worker.token}`).send({ workerId: worker.workerId });
     await claim(a).expect(204);
     store.markRunRemote("remote-run");
+    await claim(partial).expect(204);
     await claim({ workerId: b.workerId, token: a.token }).expect(403);
     const results = await Promise.all([claim(a), claim(b)]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 204]);
@@ -141,10 +154,7 @@ describe("Infinite Arms API", () => {
 
   it("accepts leased progress and exactly one fresh result, and rejects stale ones", async () => {
     const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
-    const capabilities = {
-      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
-      capacity: { maxConcurrentRuns: 1, activeRuns: 0 }
-    };
+    const capabilities = fullWorkerCapabilities;
     const enrolment = await remoteClient.post("/api/workers/enrolments").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
     const w = (await remoteClient.post("/api/worker/v1/enrol").send({ token: enrolment.body.token, name: "w", capabilities }).expect(201)).body;
     store.createCard({
@@ -169,6 +179,7 @@ describe("Infinite Arms API", () => {
     await post("progress", { leaseId, seq: 1, events: [event], status: "building" }).expect(200);
     await post("progress", { leaseId, seq: 1, events: [event] }).expect(200).expect((r) => expect(r.body.lastSeq).toBe(1));
     expect(store.getRun("report-run")?.status).toBe("building");
+    expect(store.getCard("report-card")?.latestRunStatus).toBe("building");
     const logs = store.listRunEvents("report-run").filter((e) => e.event === "log");
     expect(logs).toHaveLength(1);
     expect(JSON.stringify(logs)).not.toContain(secret);
@@ -181,21 +192,19 @@ describe("Infinite Arms API", () => {
     await post("result", { ...result, resultId: "r2", status: "failed" }).expect(409);
     await post("progress", { leaseId, seq: 2, events: [event] }).expect(409);
     expect(store.getRun("report-run")).toMatchObject({ status: "pr_ready", verdict: "PASS", headSha: "head" });
+    expect(store.getCard("report-card")).toMatchObject({ latestRunStatus: "pr_ready", latestVerdict: "PASS", latestError: null });
   });
 
   it("cancels remote runs at once when unclaimed, and signals the leased worker", async () => {
     const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
-    const capabilities = {
-      protocol: 1, providers: [], roles: [], products: [{ slug: "work", checkoutPresent: true }],
-      capacity: { maxConcurrentRuns: 2, activeRuns: 0 }
-    };
+    const capabilities = { ...fullWorkerCapabilities, capacity: { maxConcurrentRuns: 2, activeRuns: 0 } };
     const enrolment = await remoteClient.post("/api/workers/enrolments").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
     const w = (await remoteClient.post("/api/worker/v1/enrol").send({ token: enrolment.body.token, name: "w", capabilities }).expect(201)).body;
-    for (const id of ["cancel-queued", "cancel-leased"]) store.createCard({
+    for (const id of ["cancel-queued", "cancel-leased", "cancel-expired", "heartbeat-expired"]) store.createCard({
       id: `card-${id}`, productSlug: "work", boardId: "global", column: "ready", priority: "none",
       kind: "bug", title: "Cancel", body: "", paths: [], issue: null, route: manifest.route, labelSync: "not-applicable"
     });
-    for (const id of ["cancel-queued", "cancel-leased"]) {
+    for (const id of ["cancel-queued", "cancel-leased", "cancel-expired", "heartbeat-expired"]) {
       store.createRun({
         id, cardId: `card-${id}`, productSlug: "work", mode: "full", dryRun: true,
         status: "queued", route: manifest.route, branch: `factory/${id}`, worktree: "", baseSha: "base",
@@ -206,6 +215,7 @@ describe("Infinite Arms API", () => {
     store.markRunRemote("cancel-queued");
     await remoteClient.post("/api/runs/cancel-queued/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(200);
     expect(store.getRun("cancel-queued")).toMatchObject({ status: "failed", error: "cancelled" });
+    expect(store.getCard("card-cancel-queued")).toMatchObject({ latestRunStatus: "failed", latestError: "cancelled" });
     store.markRunRemote("cancel-leased");
     const auth = { Authorization: `Bearer ${w.token}` };
     const { leaseId } = (await remoteClient.post("/api/worker/v1/claim").set(auth).send({ workerId: w.workerId }).expect(200)).body;
@@ -224,6 +234,21 @@ describe("Infinite Arms API", () => {
       .send({ resultId: "c1", leaseId, status: "failed", baseSha: "base", error: "cancelled" }).expect(200);
     expect(store.getRun("cancel-leased")).toMatchObject({ status: "failed", error: "cancelled" });
     await remoteClient.post("/api/runs/cancel-leased/cancel").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(409);
+
+    store.markRunRemote("cancel-expired");
+    await remoteClient.post("/api/worker/v1/claim").set(auth).send({ workerId: w.workerId }).expect(200);
+    store.extendLeases(w.workerId, -1);
+    const expiredCancel = await remoteClient.post("/api/runs/cancel-expired/cancel")
+      .set("Authorization", `Bearer ${TOKEN}`).send({}).expect(409);
+    expect(expiredCancel.body).toMatchObject({ code: "run_not_active" });
+    expect(store.getRun("cancel-expired")).toMatchObject({ status: "failed", error: "worker_lost" });
+    expect(store.listRunEvents("cancel-expired").at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "worker_lost" } });
+
+    store.markRunRemote("heartbeat-expired");
+    await remoteClient.post("/api/worker/v1/claim").set(auth).send({ workerId: w.workerId }).expect(200);
+    store.extendLeases(w.workerId, -1);
+    await beat().expect(200).expect((r) => expect(r.body.cancelRunIds).toEqual([]));
+    expect(store.getRun("heartbeat-expired")).toMatchObject({ status: "failed", error: "worker_lost" });
   });
 
   it("accepts remote run requests only when workers are enabled", async () => {
