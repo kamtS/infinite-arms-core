@@ -194,8 +194,10 @@ Operator backup, restore, host-migration, and rollback-to-single-host procedures
 8. A full plan, approval, build and review cycle completes through a worker.
 9. Logs and artifacts contain no secrets seeded in the worker environment.
 
-## Open questions
+## Decisions on the original open questions
 
-1. Should a worker push the branch itself, or return a bundle for the coordinator to push? Pushing from the worker keeps GitHub credentials off the coordinator. A bundle keeps them off the worker. Default proposed: the worker pushes, because it already holds the checkout's git credentials.
-2. Should the coordinator fall back to local execution when no worker is available? Default proposed: no, wait and surface the reason.
-3. Artifact size limit and storage location for large verification output.
+Settled 2026-12-22 (ORP-2026-756) from what the implementation does.
+
+1. **Branch push:** the worker pushes the coordinator-assigned branch itself, using the checkout's git credentials. The coordinator never holds the worker's GitHub credentials.
+2. **Local fallback:** none. With no eligible worker a remote run waits and the board shows `no_worker` or `workers_busy`. The coordinator never runs a remote-marked run itself.
+3. **Artifacts:** the worker redacts each artifact and truncates it to 180,000 bytes (`MAX_ARTIFACT_BYTES` in `server/src/worker/agent.ts`) before upload. The coordinator stores artifacts with the run in its own data directory, so backups cover them.
