@@ -183,6 +183,30 @@ describe("SQLite store", () => {
     }
   });
 
+  it("times out only unclaimed remote runs when a queue limit is configured", () => {
+    const store = createStore(":memory:", 1_000);
+    try {
+      store.upsertProduct(manifest);
+      for (const id of ["one", "two"]) store.createCard({ ...makeInput(), id });
+      const createdAt = new Date().toISOString();
+      store.createRun(run({ createdAt }));
+      store.markRunRemote("run-1");
+      store.createRun(run({ id: "run-2", cardId: "two", createdAt }));
+      expect(store.expireLeases()).toBe(0);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 1_001);
+      expect(store.expireLeases()).toBe(1);
+      expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "worker_queue_timeout" });
+      expect(store.getCard("one")).toMatchObject({ latestRunStatus: "failed", latestError: "worker_queue_timeout" });
+      expect(store.listRunEvents("run-1").at(-1)).toMatchObject({ event: "done", data: { error: "worker_queue_timeout" } });
+      expect(store.getRun("run-2")?.status).toBe("queued");
+      expect(store.claimRun("missing", 90)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      store.close();
+    }
+  });
+
   it("routes remote claims by required roles, ready providers, and model support", () => {
     const store = createStore(":memory:");
     try {

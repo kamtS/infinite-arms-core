@@ -152,7 +152,7 @@ function productFromRow(row: Row): { manifest: FactoryManifest; lastSyncedAt: st
   return { manifest: JSON.parse(row.manifest_json as string), lastSyncedAt: row.updated_after as string | null };
 }
 
-export function createStore(filename = "data/factory.sqlite"): SqliteStore {
+export function createStore(filename = "data/factory.sqlite", workerQueueTimeoutMs = 0): SqliteStore {
   if (filename !== ":memory:") mkdirSync(dirname(filename), { recursive: true });
   const db = new DatabaseSync(filename);
   db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000");
@@ -750,7 +750,10 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
         const due = db.prepare(`SELECT 1 FROM runs WHERE worker_id IS NOT NULL AND status IN (${activeStatusesSql})
           AND (cancel_requested_at <= ? OR lease_expires_at <= ?) LIMIT 1`).get(cutoff, now());
-        if (!due) return 0;
+        const queuedDue = !due && workerQueueTimeoutMs > 0 && db.prepare(`SELECT 1 FROM runs
+          WHERE remote = 1 AND worker_id IS NULL AND status = 'queued' AND created_at <= ? LIMIT 1`)
+          .get(new Date(Date.now() - workerQueueTimeoutMs).toISOString());
+        if (!due && !queuedDue) return 0;
       }
       return transaction(sweepLeases);
     },
@@ -831,13 +834,17 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
     const cancelled = failRemoteRuns("cancel_requested_at <= ?", cutoff, "cancelled");
     const expired = failRemoteRuns("lease_expires_at <= ?", now(), "worker_lost");
-    return cancelled + expired;
+    const timedOut = workerQueueTimeoutMs > 0
+      ? failRemoteRuns("created_at <= ? AND status = 'queued'", new Date(Date.now() - workerQueueTimeoutMs).toISOString(), "worker_queue_timeout", false)
+      : 0;
+    return cancelled + expired + timedOut;
   }
 
-  function failRemoteRuns(where: string, value: string, error: "worker_lost" | "cancelled"): number {
+  function failRemoteRuns(where: string, value: string, error: "worker_lost" | "cancelled" | "worker_queue_timeout", claimed = true): number {
     const stamp = now();
     const rows = db.prepare(`UPDATE runs SET status = 'failed', error = ?, finished_at = ?
-      WHERE ${where} AND worker_id IS NOT NULL AND status IN (${activeStatusesSql}) RETURNING id, card_id`)
+      WHERE ${where} AND remote = 1 AND worker_id IS ${claimed ? "NOT NULL" : "NULL"}
+        AND status IN (${activeStatusesSql}) RETURNING id, card_id`)
       .all(error, stamp, value);
     for (const row of rows) {
       appendEvent(row.id as string, "done", { status: "failed", verdict: null, error });
