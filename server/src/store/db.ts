@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type Run } from "@infinite-arms/shared";
+import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type RouteConfig, type RouteRole, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
 import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
@@ -78,6 +78,49 @@ function workerFromRow(row: Row): WorkerRecord {
     lastHeartbeatAt: row.last_heartbeat_at as string | null,
     revokedAt: row.revoked_at as string | null
   };
+}
+
+function requiredRoles(mode: Run["mode"]): RouteRole[] {
+  if (mode === "plan") return ["planner"];
+  if (mode === "build") return ["builder", "reviewer"];
+  return ["planner", "builder", "reviewer"];
+}
+
+function workerSupportsRun(
+  capabilities: Record<string, unknown>,
+  productSlug: string,
+  mode: Run["mode"],
+  route: RouteConfig
+): boolean {
+  const products = Array.isArray(capabilities.products) ? capabilities.products : [];
+  const hasCheckout = products.some(
+    (p) => Boolean(p) && typeof p === "object" && (p as { slug?: unknown }).slug === productSlug &&
+      (p as { checkoutPresent?: unknown }).checkoutPresent === true
+  );
+  if (!hasCheckout) return false;
+
+  const roles = new Set(
+    (Array.isArray(capabilities.roles) ? capabilities.roles : []).filter((r): r is string => typeof r === "string")
+  );
+  const providers = (Array.isArray(capabilities.providers) ? capabilities.providers : []).filter(
+    (p): p is { provider: string; ready: boolean; models?: unknown } =>
+      Boolean(p) && typeof p === "object" && typeof (p as { provider?: unknown }).provider === "string" &&
+      (p as { ready?: unknown }).ready === true
+  );
+
+  for (const role of requiredRoles(mode)) {
+    if (!roles.has(role)) return false;
+    const slot = route[role];
+    if (!slot || typeof slot.provider !== "string") return false;
+    const match = providers.some((p) => {
+      if (p.provider !== slot.provider) return false;
+      if (!slot.model) return true;
+      if (p.models === undefined) return true;
+      return Array.isArray(p.models) && p.models.includes(slot.model);
+    });
+    if (!match) return false;
+  }
+  return true;
 }
 
 function productFromRow(row: Row): { manifest: FactoryManifest; lastSyncedAt: string | null } {
@@ -343,10 +386,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       }, runFromRow);
     },
     appendRunEvent(runId, event, data) {
-      const row = db.prepare(`INSERT INTO run_events (run_id, seq, event, data_json, created_at)
-        VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?, ?, ?) RETURNING *`)
-        .get(runId, runId, event, JSON.stringify(cleanEventData(event, data)), now())!;
-      return eventFromRow(row);
+      return appendEvent(runId, event, data);
     },
     lastRunEventAt(runId) {
       const row = db.prepare("SELECT created_at FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1").get(runId);
@@ -417,9 +457,10 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     },
     revokeWorker(id) {
       return transaction(() => {
+        sweepLeases();
         const revoked = db.prepare("UPDATE workers SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
           .run(now(), id).changes > 0;
-        if (revoked) failLeasedRuns("worker_id = ?", id);
+        if (revoked) failRemoteRuns("worker_id = ?", id, "worker_lost");
         return revoked;
       });
     },
@@ -437,17 +478,14 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         const held = Number(db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE worker_id = ?
           AND status IN (${activeStatusesSql})`).get(workerId)?.n);
         if (held >= max) return null;
-        const ready = new Set((Array.isArray(capabilities.products) ? capabilities.products : [])
-          .filter((p): p is { slug: string; checkoutPresent: boolean } =>
-            Boolean(p) && typeof p === "object" && (p as { checkoutPresent?: unknown }).checkoutPresent === true)
-          .map((p) => p.slug));
         for (const row of db.prepare(`SELECT * FROM runs WHERE remote = 1 AND status = 'queued' AND worker_id IS NULL
           ORDER BY created_at, rowid`).all()) {
-          if (!ready.has(row.product_slug as string)) continue;
+          const candidate = runFromRow(row);
+          if (!workerSupportsRun(capabilities, candidate.productSlug, candidate.mode, candidate.route)) continue;
           const leaseId = randomUUID();
           const leaseExpiresAt = new Date(Date.now() + leaseSeconds * 1000).toISOString();
           const claimed = db.prepare(`UPDATE runs SET worker_id = ?, lease_id = ?, lease_expires_at = ?
-            WHERE id = ? AND worker_id IS NULL AND status = 'queued' RETURNING *`).get(workerId, leaseId, leaseExpiresAt, row.id as string);
+            WHERE id = ? AND worker_id IS NULL AND status = 'queued' RETURNING *`).get(workerId, leaseId, leaseExpiresAt, candidate.id);
           if (claimed) return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt } satisfies RunLease;
         }
         return null;
@@ -458,8 +496,9 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         .run(new Date(Date.now() + leaseSeconds * 1000).toISOString(), workerId);
     },
     getRunLease(runId) {
-      const row = db.prepare("SELECT worker_id, lease_id, lease_expires_at FROM runs WHERE id = ?").get(runId);
+      const row = db.prepare("SELECT remote, worker_id, lease_id, lease_expires_at FROM runs WHERE id = ?").get(runId);
       return row ? {
+        remote: Boolean(row.remote),
         workerId: row.worker_id as string | null, leaseId: row.lease_id as string | null,
         leaseExpiresAt: row.lease_expires_at as string | null
       } : null;
@@ -474,11 +513,15 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         const lastSeq = Number(row.progress_seq);
         if (seq <= lastSeq) return { outcome: "duplicate" as const, lastSeq };
         if (seq !== lastSeq + 1) return { outcome: "seq_gap" as const, lastSeq };
-        for (const data of events) this.appendRunEvent(runId, "log", data);
+        for (const data of events) appendEvent(runId, "log", data);
         const nextStatus = row.cancel_requested_at ? null : status;
-        if (nextStatus) this.appendRunEvent(runId, "phase", { status: nextStatus });
+        if (nextStatus) appendEvent(runId, "phase", { status: nextStatus });
         db.prepare(`UPDATE runs SET progress_seq = ?, lease_expires_at = ?${nextStatus ? ", status = ?" : ""} WHERE id = ?`)
           .run(...[seq, new Date(Date.now() + leaseSeconds * 1000).toISOString(), ...(nextStatus ? [nextStatus] : []), runId]);
+        if (nextStatus) {
+          db.prepare("UPDATE cards SET latest_run_status = ?, updated_at = ? WHERE id = ?")
+            .run(nextStatus, now(), row.card_id as string);
+        }
         return { outcome: "accepted" as const, lastSeq: seq };
       });
     },
@@ -495,9 +538,12 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
           return "stale_result" as const;
         }
         if (String(row.lease_expires_at) <= now()) return "stale_result" as const;
+        const stamp = now();
         db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, error = ?, finished_at = ?
-          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, result.error, now(), runId);
-        this.appendRunEvent(runId, "done", { status: result.status, verdict: result.verdict });
+          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, result.error, stamp, runId);
+        db.prepare("UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?, updated_at = ? WHERE id = ?")
+          .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
+        appendEvent(runId, "done", { status: result.status, verdict: result.verdict, error: result.error });
         return "accepted" as const;
       });
     },
@@ -508,8 +554,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         if (!row || !row.remote) return "not_remote" as const;
         if (!activeStatuses.has(row.status as string)) return "not_active" as const;
         if (!row.worker_id) {
-          db.prepare("UPDATE runs SET status = 'failed', error = 'cancelled', finished_at = ? WHERE id = ?").run(now(), runId);
-          this.appendRunEvent(runId, "done", { status: "failed", verdict: null });
+          const stamp = now();
+          db.prepare("UPDATE runs SET status = 'failed', error = 'cancelled', finished_at = ? WHERE id = ?").run(stamp, runId);
+          db.prepare("UPDATE cards SET latest_run_status = 'failed', latest_verdict = NULL, latest_error = 'cancelled', updated_at = ? WHERE id = ?")
+            .run(stamp, row.card_id as string);
+          appendEvent(runId, "done", { status: "failed", verdict: null, error: "cancelled" });
           return "cancelled" as const;
         }
         db.prepare("UPDATE runs SET cancel_requested_at = COALESCE(cancel_requested_at, ?) WHERE id = ?").run(now(), runId);
@@ -528,19 +577,32 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
     }
   };
 
-  /** Fails runs whose lease lapsed, and cancelled runs whose worker missed the grace period. */
-  function sweepLeases(): number {
-    const failed = failLeasedRuns("lease_expires_at <= ?", now());
-    const stamp = now();
-    const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
-    return failed + (db.prepare(`UPDATE runs SET status = 'failed', error = 'cancelled', finished_at = ?
-      WHERE cancel_requested_at <= ? AND worker_id IS NOT NULL AND status IN (${activeStatusesSql})`).run(stamp, cutoff).changes as number);
+  function appendEvent(runId: string, event: RunEventRecord["event"], data: Record<string, unknown>): RunEventRecord {
+    const row = db.prepare(`INSERT INTO run_events (run_id, seq, event, data_json, created_at)
+      VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?, ?, ?) RETURNING *`)
+      .get(runId, runId, event, JSON.stringify(cleanEventData(event, data)), now())!;
+    return eventFromRow(row);
   }
 
-  function failLeasedRuns(where: string, value: string): number {
+  /** Fails cancelled runs whose worker missed the grace period, and runs whose lease lapsed. */
+  function sweepLeases(): number {
+    const cutoff = new Date(Date.now() - CANCEL_GRACE_SECONDS * 1000).toISOString();
+    const cancelled = failRemoteRuns("cancel_requested_at <= ?", cutoff, "cancelled");
+    const expired = failRemoteRuns("lease_expires_at <= ?", now(), "worker_lost");
+    return cancelled + expired;
+  }
+
+  function failRemoteRuns(where: string, value: string, error: "worker_lost" | "cancelled"): number {
     const stamp = now();
-    return db.prepare(`UPDATE runs SET status = 'failed', error = 'worker_lost', finished_at = ?
-      WHERE ${where} AND worker_id IS NOT NULL AND status IN (${activeStatusesSql})`).run(stamp, value).changes as number;
+    const rows = db.prepare(`UPDATE runs SET status = 'failed', error = ?, finished_at = ?
+      WHERE ${where} AND worker_id IS NOT NULL AND status IN (${activeStatusesSql}) RETURNING id, card_id`)
+      .all(error, stamp, value);
+    for (const row of rows) {
+      appendEvent(row.id as string, "done", { status: "failed", verdict: null, error });
+      db.prepare("UPDATE cards SET latest_run_status = 'failed', latest_verdict = NULL, latest_error = ?, updated_at = ? WHERE id = ?")
+        .run(error, stamp, row.card_id as string);
+    }
+    return rows.length;
   }
 
   function updateRow<T>(

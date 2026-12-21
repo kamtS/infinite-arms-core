@@ -66,7 +66,15 @@ describe("SQLite store", () => {
       store.createRun(run());
       store.createRun(run({ id: "run-2", cardId: "two" }));
       const capabilities = {
-        protocol: 1, products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 }
+        protocol: 1,
+        roles: ["planner", "builder", "reviewer"],
+        providers: [
+          { provider: "claude", ready: true },
+          { provider: "codex", ready: true },
+          { provider: "tfcode", ready: true }
+        ],
+        products: [{ slug: "work", checkoutPresent: true }],
+        capacity: { maxConcurrentRuns: 1 }
       };
       for (const [id, hash] of [["a", "a"], ["b", "b"]] as const) {
         store.createWorkerEnrolment(`enrol-${id}`, "9999-01-01T00:00:00Z");
@@ -79,7 +87,7 @@ describe("SQLite store", () => {
       const first = store.claimRun("a", 90);
       expect(first).toMatchObject({ workerId: "a", run: { id: "run-1" } });
       expect(store.claimRun("b", 90)).toBeNull();
-      expect(store.getRunLease("run-1")).toMatchObject({ workerId: "a", leaseId: first?.leaseId });
+      expect(store.getRunLease("run-1")).toMatchObject({ remote: true, workerId: "a", leaseId: first?.leaseId });
       expect(store.claimRun("a", 90)).toBeNull();
       expect(store.markRunRemote("run-2")).toBe(true);
       expect(store.claimRun("b", 90)).toMatchObject({ workerId: "b", run: { id: "run-2" } });
@@ -88,10 +96,76 @@ describe("SQLite store", () => {
       store.extendLeases("a", -1);
       expect(store.expireLeases()).toBe(1);
       expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "worker_lost" });
+      expect(store.listRunEvents("run-1").at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "worker_lost" } });
+      expect(store.getCard("one")).toMatchObject({ latestRunStatus: "failed", latestError: "worker_lost" });
       expect(store.getRun("run-2")?.status).toBe("queued");
       expect(store.revokeWorker("b")).toBe(true);
       expect(store.getRun("run-2")).toMatchObject({ status: "failed", error: "worker_lost" });
+      expect(store.listRunEvents("run-2").at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "worker_lost" } });
+      expect(store.getCard("two")).toMatchObject({ latestRunStatus: "failed", latestError: "worker_lost" });
       expect(store.claimRun("b", 90)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("routes remote claims by required roles, ready providers, and model support", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      for (const id of ["one", "two", "three"]) store.createCard({ ...makeInput(), id });
+      store.createRun(run({ id: "run-build", cardId: "one", mode: "build" }));
+      store.createRun(run({ id: "run-plan", cardId: "two", mode: "plan" }));
+      store.createRun(run({
+        id: "run-model", cardId: "three", mode: "plan",
+        route: { ...manifest.route, planner: { provider: "claude", model: "claude-opus-5-5" } }
+      }));
+      for (const id of ["run-build", "run-plan", "run-model"]) store.markRunRemote(id);
+
+      const enrol = (id: string, hash: string, capabilities: Record<string, unknown>) => {
+        store.createWorkerEnrolment(`enrol-${id}`, "9999-01-01T00:00:00Z");
+        store.enrolWorker(`enrol-${id}`, {
+          id, name: id, capabilities, enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+        }, hash.repeat(64));
+      };
+      enrol("empty", "a", {
+        protocol: 1, roles: [], providers: [], products: [{ slug: "work", checkoutPresent: true }],
+        capacity: { maxConcurrentRuns: 1 }
+      });
+      enrol("unready", "b", {
+        protocol: 1, roles: ["planner"], providers: [{ provider: "claude", ready: false }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 }
+      });
+      enrol("planner-only", "c", {
+        protocol: 1, roles: ["planner"],
+        providers: [{ provider: "claude", models: ["claude-sonnet-4"], ready: true }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 2 }
+      });
+      enrol("builder", "d", {
+        protocol: 1, roles: ["builder", "reviewer"],
+        providers: [{ provider: "codex", ready: true }, { provider: "tfcode", ready: true }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 }
+      });
+
+      expect(store.claimRun("empty", 90)).toBeNull();
+      expect(store.claimRun("unready", 90)).toBeNull();
+      // Skips run-build (missing builder/reviewer) and claims run-plan without head-of-line blocking.
+      expect(store.claimRun("planner-only", 90)).toMatchObject({ workerId: "planner-only", run: { id: "run-plan" } });
+      // Model mismatch or explicit empty model list blocks run-model until capabilities advertise the required model.
+      expect(store.claimRun("planner-only", 90)).toBeNull();
+      store.heartbeatWorker("planner-only", {
+        protocol: 1, roles: ["planner"],
+        providers: [{ provider: "claude", models: [], ready: true }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 2 }
+      });
+      expect(store.claimRun("planner-only", 90)).toBeNull();
+      store.heartbeatWorker("planner-only", {
+        protocol: 1, roles: ["planner"],
+        providers: [{ provider: "claude", models: ["claude-opus-5-5"], ready: true }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 2 }
+      });
+      expect(store.claimRun("planner-only", 90)).toMatchObject({ workerId: "planner-only", run: { id: "run-model" } });
+      expect(store.claimRun("builder", 90)).toMatchObject({ workerId: "builder", run: { id: "run-build" } });
     } finally {
       store.close();
     }
@@ -108,7 +182,16 @@ describe("SQLite store", () => {
       store.createWorkerEnrolment("e", "9999-01-01T00:00:00Z");
       store.enrolWorker("e", {
         id: "w", name: "w", enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null,
-        capabilities: { products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 } }
+        capabilities: {
+          roles: ["planner", "builder", "reviewer"],
+          providers: [
+            { provider: "claude", ready: true },
+            { provider: "codex", ready: true },
+            { provider: "tfcode", ready: true }
+          ],
+          products: [{ slug: "work", checkoutPresent: true }],
+          capacity: { maxConcurrentRuns: 1 }
+        }
       }, "a".repeat(64));
       const lease = store.claimRun("w", 3600)!;
       expect(store.requestRunCancel("run-1")).toBe("requested");
@@ -120,6 +203,8 @@ describe("SQLite store", () => {
         status: "failed", verdict: null, headSha: null, baseSha: "base", error: "cancelled"
       })).toBe("stale_result");
       expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "cancelled" });
+      expect(store.listRunEvents("run-1").at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "cancelled" } });
+      expect(store.getCard("one")).toMatchObject({ latestRunStatus: "failed", latestError: "cancelled" });
       expect(store.expireLeases()).toBe(0);
       expect(store.listCancelRequests("w")).toEqual([]);
     } finally {

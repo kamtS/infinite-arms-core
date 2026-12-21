@@ -46,11 +46,41 @@ describe("plan identity and run ownership (SQLite)", () => {
     const { id, store, orchestrator, calls } = fixture();
     const started = await orchestrator.startRun(id, { mode: "plan", remote: true });
     expect(started).toMatchObject({ status: "queued" });
-    expect(store.getRunLease(started.id)).toMatchObject({ workerId: null, leaseId: null });
+    expect(store.getRunLease(started.id)).toMatchObject({ remote: true, workerId: null, leaseId: null });
     expect(await orchestrator.waitForRun(started.id)).toMatchObject({ status: "queued" });
     expect(orchestrator.cancelRun(started.id)).toBe(false);
     expect(store.requestRunCancel(started.id)).toBe("cancelled");
     expect(calls).toEqual([]);
+  });
+
+  it("keeps waiting remote runs alive past local stale timeouts and sweeps expired leases on requeue", async () => {
+    const { id, store, github, providers, runsDir } = fixture();
+    const shortStale = createOrchestrator({
+      store, github, providers, runsDir, env: { FACTORY_STALE_RUN_MS: "1" }
+    });
+    const queued = await shortStale.startRun(id, { mode: "plan", remote: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await expect(shortStale.startRun(id, { mode: "plan", remote: true })).rejects.toMatchObject({
+      code: "run_in_progress", status: 409
+    });
+    expect(store.getRun(queued.id)?.status).toBe("queued");
+
+    store.createWorkerEnrolment("enrol-1", "9999-01-01T00:00:00Z");
+    store.enrolWorker("enrol-1", {
+      id: "worker-1", name: "worker-1", enrolledAt: new Date().toISOString(), lastHeartbeatAt: null, revokedAt: null,
+      capabilities: {
+        protocol: 1, roles: ["planner"], providers: [{ provider: "demo", ready: true }],
+        products: [{ slug: "acme-storefront", checkoutPresent: true }], capacity: { maxConcurrentRuns: 1 }
+      }
+    }, "a".repeat(64));
+    expect(store.claimRun("worker-1", 90)).toMatchObject({ workerId: "worker-1", run: { id: queued.id } });
+    store.extendLeases("worker-1", -1);
+
+    const requeued = await shortStale.startRun(id, { mode: "plan", remote: true });
+    expect(requeued.id).not.toBe(queued.id);
+    expect(requeued.status).toBe("queued");
+    expect(store.getRun(queued.id)).toMatchObject({ status: "failed", error: "worker_lost" });
+    expect(store.listRunEvents(queued.id).at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "worker_lost" } });
   });
 
   it("offers a too-large plan for splitting even though its run halts as blocked", async () => {
