@@ -27,7 +27,9 @@
     "test": "vitest run",
     "check:public": "node scripts/check-public-clean.mjs",
     "check": "npm run typecheck && npm test && npm run build && npm run check:public",
-    "infinite-arms": "tsx server/src/cli.ts"
+    "infinite-arms": "tsx server/src/cli.ts",
+    "preworker": "tsc -b shared",
+    "worker": "tsx server/src/worker/main.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
