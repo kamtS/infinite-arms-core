@@ -33,7 +33,11 @@ export function openRuntime({
 
   const manifests = [...products.values()];
   const db = mode === "demo" ? "factory.demo.sqlite" : "factory.sqlite";
-  const store = createStore(env.FACTORY_DB ?? join(root, "data", db));
+  const workerQueueTimeoutMs = Number(env.INFINITE_ARMS_WORKER_QUEUE_TIMEOUT_MS ?? 0);
+  if (!Number.isSafeInteger(workerQueueTimeoutMs) || workerQueueTimeoutMs < 0) {
+    throw new Error("INFINITE_ARMS_WORKER_QUEUE_TIMEOUT_MS must be a non-negative integer.");
+  }
+  const store = createStore(env.FACTORY_DB ?? join(root, "data", db), workerQueueTimeoutMs);
   try {
     for (const manifest of manifests) store.upsertProduct(manifest);
     const github = createGithub(store, { mode, env, recordLabelCreate: store.recordLabelCreate });
