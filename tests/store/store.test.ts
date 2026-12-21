@@ -109,6 +109,67 @@ describe("SQLite store", () => {
     }
   });
 
+  it("resumes a valid lease after a coordinator restart and fails an expired one", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-restart-"));
+    try {
+      const path = join(directory, "factory.db");
+      const capabilities = {
+        protocol: 1, roles: ["planner", "builder", "reviewer"],
+        providers: [{ provider: "claude", ready: true }, { provider: "codex", ready: true }, { provider: "tfcode", ready: true }],
+        products: [{ slug: "work", checkoutPresent: true }], capacity: { maxConcurrentRuns: 2 }
+      };
+      const first = createStore(path);
+      first.upsertProduct(manifest);
+      for (const id of ["one", "two"]) first.createCard({ ...makeInput(), id });
+      first.createRun(run());
+      first.createRun(run({ id: "run-2", cardId: "two" }));
+      first.createWorkerEnrolment("enrol-a", "9999-01-01T00:00:00Z");
+      first.enrolWorker("enrol-a", {
+        id: "a", name: "a", capabilities, enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+      }, "a".repeat(64));
+      first.markRunRemote("run-1");
+      first.markRunRemote("run-2");
+      const live = first.claimRun("a", 90)!;
+      const lapsed = first.claimRun("a", 90)!;
+      first.close();
+
+      const second = createStore(path);
+      try {
+        expect(second.getRunLease(live.run.id)).toMatchObject({ workerId: "a", leaseId: live.leaseId });
+        expect(second.expireLeases()).toBe(0);
+        expect(second.recordWorkerProgress("a", live.run.id, live.leaseId, 1, [], null, 90).outcome).toBe("accepted");
+        expect(second.getRun(live.run.id)).toMatchObject({ status: "queued", error: null });
+        expect(second.recordWorkerProgress("a", lapsed.run.id, "wrong-lease", 1, [], null, 90).outcome).toBe("lease_lost");
+        second.extendLeases("a", -1);
+        expect(second.expireLeases()).toBe(2);
+        expect(second.getRun(lapsed.run.id)).toMatchObject({ status: "failed", error: "worker_lost" });
+      } finally {
+        second.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the board usable and queues remote runs when every worker is offline", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      store.createCard({ ...makeInput(), id: "one" });
+      store.createRun(run());
+      expect(store.markRunRemote("run-1")).toBe(true);
+      expect(store.listWorkers()).toEqual([]);
+      expect(store.claimRun("missing", 90)).toBeNull();
+      expect(store.expireLeases()).toBe(0);
+      expect(store.getRun("run-1")).toMatchObject({ status: "queued", error: null });
+      store.createCard({ ...makeInput(), id: "two", title: "Two" });
+      expect(store.updateCard("two", { column: "ready" })).toMatchObject({ column: "ready" });
+      expect(store.getCard("one")).toMatchObject({ id: "one" });
+    } finally {
+      store.close();
+    }
+  });
+
   it("routes remote claims by required roles, ready providers, and model support", () => {
     const store = createStore(":memory:");
     try {
