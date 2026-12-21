@@ -166,6 +166,27 @@ export function planInputsChanged(card: Card, patch: Partial<Card>): boolean {
   ) || (patch.paths !== undefined && JSON.stringify(card.paths) !== JSON.stringify(patch.paths));
 }
 
+export type WorkerStatus = "online" | "stale" | "revoked";
+
+export type RunLeaseState = "unclaimed" | "leased" | "cancelling" | "expired" | "lost" | "finished";
+
+export interface RunWorkerInfo {
+  workerId: string | null;
+  workerName: string | null;
+  leaseState: RunLeaseState;
+  leaseExpiresAt: string | null;
+  lastHeartbeatAgeSeconds: number | null;
+  waitReason: "no_worker" | "workers_busy" | null;
+}
+
+export interface WorkerActiveRunSummary {
+  id: string;
+  cardId: string;
+  productSlug: string;
+  status: RunStatus;
+  leaseExpiresAt: string | null;
+}
+
 export interface Run {
   id: string;
   cardId: string;
@@ -185,6 +206,8 @@ export interface Run {
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
+  remote?: boolean;
+  worker?: RunWorkerInfo | null;
 }
 
 export type ArtifactName = "plan" | "diff" | "verification" | "verdict" | "pr_preview";

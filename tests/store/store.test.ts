@@ -94,10 +94,23 @@ describe("SQLite store", () => {
 
       expect(store.claimRun("a", -1)).toBeNull();
       store.extendLeases("a", -1);
+      expect(store.getRun("run-1")?.worker).toMatchObject({ workerId: "a", workerName: "a", leaseState: "expired" });
       expect(store.expireLeases()).toBe(1);
       expect(store.getRun("run-1")).toMatchObject({ status: "failed", error: "worker_lost" });
       expect(store.listRunEvents("run-1").at(-1)).toMatchObject({ event: "done", data: { status: "failed", error: "worker_lost" } });
       expect(store.getCard("one")).toMatchObject({ latestRunStatus: "failed", latestError: "worker_lost" });
+      expect(store.getRun("run-1")?.worker).toMatchObject({ workerId: "a", workerName: "a", leaseState: "lost" });
+
+      // Worker summaries classify online vs stale heartbeats and list active runs held.
+      store.heartbeatWorker("b", capabilities);
+      const online = store.listWorkerSummaries(120).find((w) => w.id === "b");
+      expect(online).toMatchObject({
+        status: "online",
+        capacity: { maxConcurrentRuns: 1, activeRuns: 1 },
+        activeRuns: [{ id: "run-2", cardId: "two", productSlug: "work", status: "queued" }]
+      });
+      const stale = store.listWorkerSummaries(-1).find((w) => w.id === "b");
+      expect(stale?.status).toBe("stale");
       expect(store.getRun("run-2")?.status).toBe("queued");
       expect(store.revokeWorker("b")).toBe(true);
       expect(store.getRun("run-2")).toMatchObject({ status: "failed", error: "worker_lost" });

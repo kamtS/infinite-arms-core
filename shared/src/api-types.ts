@@ -12,7 +12,9 @@ import type {
   RouteConfig,
   Run,
   RunArtifacts,
-  RunMode
+  RunMode,
+  WorkerActiveRunSummary,
+  WorkerStatus
 } from "./domain.js";
 import type { FactoryManifest } from "./manifest.js";
 import type { CardSupportMeta, SupportConfig, SupportTicketSubmission } from "./support.js";
@@ -139,6 +141,26 @@ export interface RunDetailResponse {
 
 export interface ProvidersResponse {
   providers: ProviderHealth[];
+}
+
+export interface WorkerSummary {
+  id: string;
+  name: string;
+  status: WorkerStatus;
+  capabilities: Record<string, unknown>;
+  capacity: {
+    maxConcurrentRuns: number;
+    activeRuns: number;
+  };
+  activeRuns: WorkerActiveRunSummary[];
+  enrolledAt: string;
+  lastHeartbeatAt: string | null;
+  lastHeartbeatAgeSeconds: number | null;
+  revokedAt: string | null;
+}
+
+export interface WorkersResponse {
+  workers: WorkerSummary[];
 }
 
 export interface SyncResponse {

@@ -621,6 +621,236 @@ describe("Infinite Arms API", () => {
     await client.post("/api/worker/v1/enrol").send({}).expect(404);
   });
 
+  it("reports worker status, active runs, and per-run lease observability", async () => {
+    const remoteClient = request(makeApp({ remote: { token: TOKEN }, workersEnabled: true }));
+    const adminAuth = { Authorization: `Bearer ${TOKEN}` };
+
+    store.createCard({
+      id: "obs-card", productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Observe remote run", body: "", paths: [], issue: null,
+      route: manifest.route, labelSync: "not-applicable"
+    });
+    // Local runs keep their existing shape with no remote/worker fields.
+    store.createRun({
+      id: "local-obs", cardId: "obs-card", productSlug: "work", mode: "plan", dryRun: true,
+      status: "planned", route: manifest.route, branch: "factory/local", worktree: "/tmp/wt", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: new Date().toISOString(),
+      createdAt: new Date(Date.now() - 2_000).toISOString()
+    });
+    const localDetail = await remoteClient.get("/api/runs/local-obs").set(adminAuth).expect(200);
+    expect(localDetail.body.run.remote).toBeUndefined();
+    expect(localDetail.body.run.worker).toBeUndefined();
+
+    // Queue a remote run while no worker is online -> unclaimed with waitReason: no_worker.
+    store.createRun({
+      id: "remote-obs", cardId: "obs-card", productSlug: "work", mode: "full", dryRun: true,
+      status: "queued", route: manifest.route, branch: "factory/obs", worktree: "", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+      createdAt: new Date().toISOString()
+    });
+    store.markRunRemote("remote-obs");
+    const waitingNoWorker = await remoteClient.get("/api/runs/remote-obs").set(adminAuth).expect(200);
+    expect(waitingNoWorker.body.run).toMatchObject({
+      remote: true,
+      worker: {
+        workerId: null,
+        workerName: null,
+        leaseState: "unclaimed",
+        leaseExpiresAt: null,
+        lastHeartbeatAgeSeconds: null,
+        waitReason: "no_worker"
+      }
+    });
+
+    // Enrol a worker: before its first heartbeat it is listed as stale.
+    const enrolment = await remoteClient.post("/api/workers/enrolments").set(adminAuth).send({}).expect(201);
+    const worker = (await remoteClient.post("/api/worker/v1/enrol").send({
+      token: enrolment.body.token, name: "worker-alpha", capabilities: fullWorkerCapabilities
+    }).expect(201)).body;
+    const workerAuth = { Authorization: `Bearer ${worker.token}` };
+
+    const beforeHeartbeat = await remoteClient.get("/api/workers").set(adminAuth).expect(200);
+    expect(beforeHeartbeat.body.workers[0]).toMatchObject({
+      id: worker.workerId,
+      name: "worker-alpha",
+      status: "stale",
+      lastHeartbeatAgeSeconds: null,
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 },
+      activeRuns: []
+    });
+
+    // After a heartbeat, worker is online and waitReason clears on the queued run.
+    await remoteClient.post("/api/worker/v1/heartbeat").set(workerAuth)
+      .send({ workerId: worker.workerId, capabilities: fullWorkerCapabilities }).expect(200);
+    const readyWait = await remoteClient.get("/api/runs/remote-obs").set(adminAuth).expect(200);
+    expect(readyWait.body.run.worker).toMatchObject({ leaseState: "unclaimed", waitReason: null });
+
+    // Once claimed, worker listing shows capacity/activeRuns and run detail shows leased state.
+    const claim = (await remoteClient.post("/api/worker/v1/claim").set(workerAuth)
+      .send({ workerId: worker.workerId }).expect(200)).body;
+
+    // A second queued run while the only eligible online worker is busy reports waitReason: workers_busy.
+    store.createCard({
+      id: "obs-card-2", productSlug: "work", boardId: "global", column: "ready", priority: "none",
+      kind: "bug", title: "Queued behind busy worker", body: "", paths: [], issue: null,
+      route: manifest.route, labelSync: "not-applicable"
+    });
+    store.createRun({
+      id: "remote-obs-busy", cardId: "obs-card-2", productSlug: "work", mode: "plan", dryRun: true,
+      status: "queued", route: manifest.route, branch: "factory/obs-busy", worktree: "", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+      createdAt: new Date().toISOString()
+    });
+    store.markRunRemote("remote-obs-busy");
+    const busyWait = await remoteClient.get("/api/runs/remote-obs-busy").set(adminAuth).expect(200);
+    expect(busyWait.body.run.worker).toMatchObject({ leaseState: "unclaimed", waitReason: "workers_busy" });
+
+    // Cancelling the unclaimed run transitions leaseState to finished with no assigned worker.
+    await remoteClient.post("/api/runs/remote-obs-busy/cancel").set(adminAuth).send({}).expect(200);
+    const cancelledUnclaimed = await remoteClient.get("/api/runs/remote-obs-busy").set(adminAuth).expect(200);
+    expect(cancelledUnclaimed.body.run.worker).toMatchObject({
+      workerId: null, workerName: null, leaseState: "finished", waitReason: null
+    });
+
+    const onlineWorkers = await remoteClient.get("/api/workers").set(adminAuth).expect(200);
+    expect(onlineWorkers.body.workers[0]).toMatchObject({
+      id: worker.workerId,
+      status: "online",
+      lastHeartbeatAgeSeconds: expect.any(Number),
+      capacity: { maxConcurrentRuns: 1, activeRuns: 1 },
+      activeRuns: [{ id: "remote-obs", cardId: "obs-card", productSlug: "work", status: "queued", leaseExpiresAt: claim.leaseExpiresAt }]
+    });
+    const leasedRun = await remoteClient.get("/api/runs/remote-obs").set(adminAuth).expect(200);
+    expect(leasedRun.body.run).toMatchObject({
+      remote: true,
+      worker: {
+        workerId: worker.workerId,
+        workerName: "worker-alpha",
+        leaseState: "leased",
+        leaseExpiresAt: claim.leaseExpiresAt,
+        lastHeartbeatAgeSeconds: expect.any(Number),
+        waitReason: null
+      }
+    });
+    const cardDetail = await remoteClient.get("/api/cards/obs-card").set(adminAuth).expect(200);
+    expect(cardDetail.body.runs[0]).toMatchObject({
+      id: "remote-obs",
+      remote: true,
+      worker: { workerName: "worker-alpha", leaseState: "leased" }
+    });
+
+    // Cancel request flips leaseState to cancelling until the worker or lease ends it.
+    await remoteClient.post("/api/runs/remote-obs/cancel").set(adminAuth).send({}).expect(202);
+    const cancellingRun = await remoteClient.get("/api/runs/remote-obs").set(adminAuth).expect(200);
+    expect(cancellingRun.body.run.worker).toMatchObject({ leaseState: "cancelling" });
+
+    // Revoking the worker marks the worker revoked and the interrupted run lost.
+    await remoteClient.post(`/api/workers/${worker.workerId}/revoke`).set(adminAuth).send({}).expect(204);
+    const revokedWorkers = await remoteClient.get("/api/workers").set(adminAuth).expect(200);
+    expect(revokedWorkers.body.workers[0]).toMatchObject({
+      id: worker.workerId,
+      status: "revoked",
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 },
+      activeRuns: []
+    });
+    const lostRun = await remoteClient.get("/api/runs/remote-obs").set(adminAuth).expect(200);
+    expect(lostRun.body.run).toMatchObject({
+      status: "failed",
+      error: "worker_lost",
+      remote: true,
+      worker: { workerId: worker.workerId, workerName: "worker-alpha", leaseState: "lost", waitReason: null }
+    });
+
+    // A remote run completed normally reports leaseState: finished with its worker name.
+    const enrol2 = await remoteClient.post("/api/workers/enrolments").set(adminAuth).send({}).expect(201);
+    const worker2 = (await remoteClient.post("/api/worker/v1/enrol").send({
+      token: enrol2.body.token, name: "worker-beta", capabilities: fullWorkerCapabilities
+    }).expect(201)).body;
+    const worker2Auth = { Authorization: `Bearer ${worker2.token}` };
+    store.createRun({
+      id: "remote-obs-done", cardId: "obs-card-2", productSlug: "work", mode: "plan", dryRun: true,
+      status: "queued", route: manifest.route, branch: "factory/obs-done", worktree: "", baseSha: "base",
+      headSha: null, prUrl: null, verdict: null, error: null, startedAt: null, finishedAt: null,
+      createdAt: new Date().toISOString()
+    });
+    store.markRunRemote("remote-obs-done");
+    const doneClaim = (await remoteClient.post("/api/worker/v1/claim").set(worker2Auth)
+      .send({ workerId: worker2.workerId }).expect(200)).body;
+    await remoteClient.post("/api/worker/v1/runs/remote-obs-done/result").set(worker2Auth).send({
+      resultId: "obs-done-res", leaseId: doneClaim.leaseId, status: "planned",
+      verdict: null, headSha: null, baseSha: "base", error: null
+    }).expect(200);
+    const finishedRun = await remoteClient.get("/api/runs/remote-obs-done").set(adminAuth).expect(200);
+    expect(finishedRun.body.run.worker).toMatchObject({
+      workerId: worker2.workerId, workerName: "worker-beta", leaseState: "finished", waitReason: null
+    });
+  });
+
+  it("rate-limits worker enrolment, per-worker claims, and failed worker authentication", async () => {
+    const limitedClient = request(makeApp({
+      remote: { token: TOKEN },
+      workersEnabled: true,
+      workerRateLimits: { enrolMax: 2, enrolWindowMs: 60_000, claimMax: 2, claimWindowMs: 60_000, authFailMax: 2, authFailWindowMs: 60_000 }
+    }));
+    const adminAuth = { Authorization: `Bearer ${TOKEN}` };
+
+    const enrolOne = async (name: string) => {
+      const e = await limitedClient.post("/api/workers/enrolments").set(adminAuth).send({}).expect(201);
+      return (await limitedClient.post("/api/worker/v1/enrol").send({
+        token: e.body.token, name, capabilities: fullWorkerCapabilities
+      }).expect(201)).body as { workerId: string; token: string };
+    };
+
+    const w1 = await enrolOne("worker-1");
+    const w2 = await enrolOne("worker-2");
+
+    // Third enrolment from the same IP within the window is rate-limited with Retry-After.
+    const e3 = await limitedClient.post("/api/workers/enrolments").set(adminAuth).send({}).expect(201);
+    const blockedEnrol = await limitedClient.post("/api/worker/v1/enrol").send({
+      token: e3.body.token, name: "worker-3", capabilities: fullWorkerCapabilities
+    }).expect(429);
+    expect(blockedEnrol.body).toMatchObject({ code: "rate_limited" });
+    expect(Number(blockedEnrol.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+
+    // Per-worker claim rate limit: worker-1 hits 429 on 3rd claim, while worker-2 still succeeds.
+    await limitedClient.post("/api/worker/v1/claim").set("Authorization", `Bearer ${w1.token}`).send({ workerId: w1.workerId }).expect(204);
+    await limitedClient.post("/api/worker/v1/claim").set("Authorization", `Bearer ${w1.token}`).send({ workerId: w1.workerId }).expect(204);
+    const blockedClaim = await limitedClient.post("/api/worker/v1/claim")
+      .set("Authorization", `Bearer ${w1.token}`).send({ workerId: w1.workerId }).expect(429);
+    expect(blockedClaim.body).toMatchObject({ code: "rate_limited" });
+    expect(Number(blockedClaim.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    await limitedClient.post("/api/worker/v1/claim").set("Authorization", `Bearer ${w2.token}`).send({ workerId: w2.workerId }).expect(204);
+
+    // Failed auth rate limit: two bad bearer attempts trigger 429 on the next request from the same IP.
+    await limitedClient.post("/api/worker/v1/heartbeat").set("Authorization", "Bearer bad-token-1")
+      .send({ workerId: w1.workerId, capabilities: fullWorkerCapabilities }).expect(401);
+    await limitedClient.post("/api/worker/v1/heartbeat").set("Authorization", "Bearer bad-token-2")
+      .send({ workerId: w1.workerId, capabilities: fullWorkerCapabilities }).expect(401);
+    const blockedAuth = await limitedClient.post("/api/worker/v1/heartbeat")
+      .set("Authorization", `Bearer ${w2.token}`)
+      .send({ workerId: w2.workerId, capabilities: fullWorkerCapabilities }).expect(429);
+    expect(blockedAuth.body).toMatchObject({ code: "rate_limited" });
+    expect(Number(blockedAuth.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+
+    // Invalid enrolment tokens also count toward the failed-auth rate limit.
+    const enrolFailClient = request(makeApp({
+      remote: { token: TOKEN },
+      workersEnabled: true,
+      workerRateLimits: { enrolMax: 10, enrolWindowMs: 60_000, authFailMax: 2, authFailWindowMs: 60_000 }
+    }));
+    await enrolFailClient.post("/api/worker/v1/enrol").send({
+      token: "bogus-1", name: "attacker", capabilities: fullWorkerCapabilities
+    }).expect(401);
+    await enrolFailClient.post("/api/worker/v1/enrol").send({
+      token: "bogus-2", name: "attacker", capabilities: fullWorkerCapabilities
+    }).expect(401);
+    const blockedAfterEnrolFails = await enrolFailClient.post("/api/worker/v1/enrol").send({
+      token: "bogus-3", name: "attacker", capabilities: fullWorkerCapabilities
+    }).expect(429);
+    expect(blockedAfterEnrolFails.body).toMatchObject({ code: "rate_limited" });
+    expect(Number(blockedAfterEnrolFails.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+  });
+
   it("serves health and run events while a delayed version probe refreshes once", async () => {
     const bin = join(configsDir, "slow-claude");
     const started = join(configsDir, "probe-started");

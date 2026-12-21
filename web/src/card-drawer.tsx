@@ -16,6 +16,7 @@ import {
   fallbackProviderLabel,
   kindLabel,
   priorityLabel,
+  remoteRunSummary,
   roleLabel,
   runStatusLabel,
   sameUnderlyingVendor,
@@ -54,6 +55,7 @@ export function CardDrawer({
   const [busy, setBusy] = useState(false);
   const [dryRun, setDryRun] = useState(true);
   const { active, latest, artifacts, loading, refresh, error: loadError } = useCardRun(card.id, onCard);
+  const remoteSummary = latest ? remoteRunSummary(latest) : null;
   const disabled = busy || loading || Boolean(loadError);
   const { runBlock, planBlock } = runControls(card, {
     active: Boolean(active), demo, checkoutExists, requirePlanApproval
@@ -242,6 +244,9 @@ export function CardDrawer({
                     ? " — approved. Click Start run to build."
                     : ""}
               </p>
+            ) : null}
+            {remoteSummary ? (
+              <p className="hint">{remoteSummary}</p>
             ) : null}
           </section>
         )}
