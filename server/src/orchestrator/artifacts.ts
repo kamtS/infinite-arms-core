@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ArtifactName, Card, FactoryManifest, RunArtifacts } from "@infinite-arms/shared";
 import type { FactoryStore, RunEventRecord } from "../contracts.js";
@@ -35,12 +35,18 @@ export function createArtifacts(
     return path.join(runsDir, runId);
   }
 
-  function writeArtifact(state: RunState, name: ArtifactName, content: string): string {
+  function writeRunArtifact(runId: string, name: ArtifactName, content: string): string {
+    const dir = runDirFor(runId);
+    mkdirSync(dir, { recursive: true });
     const file = ARTIFACT_FILES[name];
     const saved = truncateOutput(sanitizeOutput(content));
-    writeFileSync(path.join(state.runDir, file), saved, "utf8");
-    emit(state.run.id, "artifact", { name, file });
+    writeFileSync(path.join(dir, file), saved, "utf8");
+    emit(runId, "artifact", { name, file });
     return saved;
+  }
+
+  function writeArtifact(state: RunState, name: ArtifactName, content: string): string {
+    return writeRunArtifact(state.run.id, name, content);
   }
 
   function getRunArtifacts(runId: string): RunArtifacts {
@@ -100,7 +106,7 @@ export function createArtifacts(
       ? { runId: latest.id, markdown } : null;
   }
 
-  return { runDirFor, writeArtifact, getRunArtifacts, readArtifact, currentPlan, splittablePlan, sizeExceptionPlan };
+  return { runDirFor, writeArtifact, writeRunArtifact, getRunArtifacts, readArtifact, currentPlan, splittablePlan, sizeExceptionPlan };
 }
 
 export type WriteArtifact = ReturnType<typeof createArtifacts>["writeArtifact"];

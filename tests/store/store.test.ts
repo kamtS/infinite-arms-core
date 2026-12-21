@@ -274,6 +274,94 @@ describe("SQLite store", () => {
     }
   });
 
+  it("enforces mode transitions, approved plan hash matching, and unpinned baseSha capture on remote results", () => {
+    const store = createStore(":memory:");
+    try {
+      store.upsertProduct(manifest);
+      for (const id of ["one", "two"]) store.createCard({ ...makeInput(), id });
+      const capabilities = {
+        protocol: 1, roles: ["planner", "builder", "reviewer"],
+        providers: [
+          { provider: "claude", ready: true },
+          { provider: "codex", ready: true },
+          { provider: "tfcode", ready: true }
+        ],
+        products: [{ slug: "work", checkoutPresent: true }],
+        capacity: { maxConcurrentRuns: 2 }
+      };
+      store.createWorkerEnrolment("e-plan", "9999-01-01T00:00:00Z");
+      store.enrolWorker("e-plan", {
+        id: "w", name: "w", capabilities, enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+      }, "a".repeat(64));
+
+      // Plan run with unpinned baseSha cannot finish as pr_ready, and records baseSha + pending approval on planned.
+      store.createRun(run({ id: "plan-1", cardId: "one", mode: "plan", baseSha: "" }));
+      store.markRunRemote("plan-1");
+      const planLease = store.claimRun("w", 90)!;
+      expect(planLease.approvedPlan).toBeNull();
+      expect(store.touchWorkerLease("w", "plan-1", planLease.leaseId, 90)).toBe(true);
+      expect(store.touchWorkerLease("w", "plan-1", "wrong", 90)).toBe(false);
+      expect(store.recordWorkerResult("w", "plan-1", planLease.leaseId, "bad-mode", {
+        status: "pr_ready", verdict: "PASS", headSha: "h1", baseSha: "worker-base", error: null
+      })).toBe("stale_result");
+      expect(store.recordWorkerResult("w", "plan-1", planLease.leaseId, "ok-plan", {
+        status: "planned", verdict: null, headSha: null, baseSha: "worker-base", error: null, planDigest: "digest-1"
+      })).toBe("accepted");
+      expect(store.getRun("plan-1")).toMatchObject({ status: "planned", baseSha: "worker-base", planDigest: "digest-1" });
+      expect(store.getCard("one")).toMatchObject({ planApproval: "pending", planRunId: "plan-1" });
+
+      // Build run with pinned approved plan cannot finish as planned or with a mismatched plan hash.
+      store.createRun(run({ id: "build-1", cardId: "two", mode: "build", baseSha: "pinned-base" }));
+      store.markRunRemote("build-1", { approvedPlan: { runId: "plan-1", sha256: "b".repeat(64) }, planScopeDigest: "scope-1" });
+      const buildLease = store.claimRun("w", 90)!;
+      expect(buildLease.approvedPlan).toEqual({ runId: "plan-1", sha256: "b".repeat(64) });
+      expect(buildLease.planScopeDigest).toBe("scope-1");
+      expect(store.getRun("build-1")?.startedAt).toEqual(expect.any(String));
+      expect(store.recordWorkerResult("w", "build-1", buildLease.leaseId, "bad-mode", {
+        status: "planned", verdict: null, headSha: null, baseSha: "pinned-base", error: null
+      })).toBe("stale_result");
+      expect(store.recordWorkerResult("w", "build-1", buildLease.leaseId, "bad-hash", {
+        status: "pr_ready", verdict: "PASS", headSha: "h2", baseSha: "pinned-base", error: null,
+        approvedPlanSha256: "c".repeat(64)
+      })).toBe("stale_result");
+      expect(store.recordWorkerResult("w", "build-1", buildLease.leaseId, "ok-build", {
+        status: "pr_ready", verdict: "PASS", headSha: "h2", baseSha: "pinned-base", error: null,
+        approvedPlanSha256: "b".repeat(64)
+      })).toBe("accepted");
+      expect(store.getRun("build-1")).toMatchObject({ status: "pr_ready", verdict: "PASS", headSha: "h2" });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("upgrades v9 databases to v10 without losing existing runs or cards", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-v9-migrate-"));
+    const file = join(directory, "v9.sqlite");
+    try {
+      const first = createStore(file);
+      first.upsertProduct(manifest);
+      first.createCard(makeInput());
+      first.createRun(run({ status: "planned" }));
+      first.close();
+
+      const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+      const db = new DatabaseSync(file);
+      db.exec(`ALTER TABLE runs DROP COLUMN approved_plan_run_id;
+        ALTER TABLE runs DROP COLUMN approved_plan_sha256;
+        ALTER TABLE runs DROP COLUMN plan_scope_digest;
+        PRAGMA user_version = 9;`);
+      db.close();
+
+      const upgraded = createStore(file);
+      expect(upgraded.getCard("one")?.title).toBe("One");
+      expect(upgraded.getRun("run-1")?.status).toBe("planned");
+      expect(upgraded.getRunLease("run-1")).toMatchObject({ approvedPlan: null, planScopeDigest: null });
+      upgraded.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("upgrades v1 once, preserving history while retiring unbound approvals", () => {
     const directory = mkdtempSync(join(tmpdir(), "factory-migrate-"));
     const file = join(directory, "old.sqlite");

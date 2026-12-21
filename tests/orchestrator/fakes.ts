@@ -199,6 +199,15 @@ export class FakeStore implements FactoryStore {
     return null;
   }
   extendLeases(): void {}
+  touchWorkerLease() {
+    return false;
+  }
+  getWorkerRunControl() {
+    return null;
+  }
+  failClaimedRun() {
+    return false;
+  }
   getRunLease() {
     return null;
   }

@@ -173,3 +173,11 @@ export const sizeExceptionMigration = `
 ALTER TABLE cards ADD COLUMN size_exception_json TEXT;
 PRAGMA user_version = 9;
 `;
+
+// Version 10 pins the card scope digest and any approved plan revision/hash on a remote run.
+export const workerApprovedPlanMigration = `
+ALTER TABLE runs ADD COLUMN approved_plan_run_id TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN approved_plan_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN plan_scope_digest TEXT;
+PRAGMA user_version = 10;
+`;

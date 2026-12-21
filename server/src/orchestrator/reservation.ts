@@ -66,7 +66,7 @@ export function reserveRun(deps: ReservationDeps, cardId: string, options: Start
       route: demo ? demoRoute : route,
       branch: `factory/${slugify(card.title) || "card"}-${shortId}`,
       worktree: demo ? "" : worktreePathFor(checkout, shortId),
-      baseSha: "", headSha: null, prUrl: null, verdict: null, error: null,
+      baseSha: options.baseSha ?? "", headSha: null, prUrl: null, verdict: null, error: null,
       startedAt: null, finishedAt: null, createdAt: new Date().toISOString()
     });
     store.updateCard(cardId, { latestRunStatus: "queued", latestError: null, latestVerdict: null });

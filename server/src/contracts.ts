@@ -74,6 +74,8 @@ export interface RunLease {
   workerId: string;
   leaseId: string;
   leaseExpiresAt: string;
+  approvedPlan: { runId: string; sha256: string } | null;
+  planScopeDigest: string | null;
 }
 
 export interface FactoryStore {
@@ -178,10 +180,23 @@ export interface FactoryStore {
   heartbeatWorker(id: string, capabilities: Record<string, unknown>): WorkerRecord | null;
   revokeWorker(id: string): boolean;
   // Remote runs: pin a queued remote run to one worker under a lease. Expired or revoked leases fail the run as worker_lost.
-  markRunRemote(runId: string): boolean;
+  markRunRemote(
+    runId: string,
+    binding?: { approvedPlan?: { runId: string; sha256: string } | null; planScopeDigest?: string | null } | null
+  ): boolean;
   claimRun(workerId: string, leaseSeconds: number): RunLease | null;
   extendLeases(workerId: string, leaseSeconds: number): void;
-  getRunLease(runId: string): { remote: boolean; workerId: string | null; leaseId: string | null; leaseExpiresAt: string | null } | null;
+  touchWorkerLease(workerId: string, runId: string, leaseId: string, leaseSeconds: number): boolean;
+  getWorkerRunControl(workerId: string, runId: string, leaseId: string): { cancel: boolean; leaseExpiresAt: string } | null;
+  failClaimedRun(workerId: string, runId: string, leaseId: string, status: "failed" | "blocked", error: string): boolean;
+  getRunLease(runId: string): {
+    remote: boolean;
+    workerId: string | null;
+    leaseId: string | null;
+    leaseExpiresAt: string | null;
+    approvedPlan: { runId: string; sha256: string } | null;
+    planScopeDigest: string | null;
+  } | null;
   /** Cancels an unclaimed remote run at once, or flags a leased one for its worker to stop within the grace period. */
   requestRunCancel(runId: string): "cancelled" | "requested" | "not_remote" | "not_active";
   listCancelRequests(workerId: string): string[];
@@ -192,7 +207,15 @@ export interface FactoryStore {
   ): { outcome: "accepted" | "duplicate" | "seq_gap" | "lease_lost"; lastSeq: number };
   recordWorkerResult(
     workerId: string, runId: string, leaseId: string, resultId: string,
-    result: { status: RunStatus; verdict: "PASS" | "FAIL" | null; headSha: string | null; baseSha: string; error: string | null }
+    result: {
+      status: RunStatus;
+      verdict: "PASS" | "FAIL" | null;
+      headSha: string | null;
+      baseSha: string;
+      error: string | null;
+      planDigest?: string | null;
+      approvedPlanSha256?: string | null;
+    }
   ): "accepted" | "duplicate" | "stale_result";
 }
 
@@ -260,6 +283,8 @@ export interface StartRunOptions {
   publishPr?: boolean;
   /** Queue the run for an enrolled worker instead of executing it here. Opt-in; the default stays single-host. */
   remote?: boolean;
+  /** Optional base commit SHA pinned by the coordinator for a remote run. */
+  baseSha?: string;
 }
 
 export interface BoardApprovalResult {
@@ -294,6 +319,7 @@ export interface Orchestrator {
   cancelAllActiveRuns?(): void;
   getRunArtifacts(runId: string): RunArtifacts;
   readArtifact(runId: string, name: ArtifactName): string | null;
+  writeArtifact?(runId: string, name: ArtifactName, content: string): string;
   subscribe(runId: string, listener: (ev: RunEventRecord) => void): () => void;
 }
 

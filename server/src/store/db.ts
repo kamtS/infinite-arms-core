@@ -6,7 +6,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type RouteConfig, type RouteRole, type Run } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerApprovedPlanMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -135,7 +135,7 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 9) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 10) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -167,6 +167,11 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       const cols = db.prepare("PRAGMA table_info(cards)").all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "size_exception_json")) db.exec(sizeExceptionMigration);
       else db.exec("PRAGMA user_version = 9;");
+    }
+    if (version < 10) {
+      const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "approved_plan_run_id")) db.exec(workerApprovedPlanMigration);
+      else db.exec("PRAGMA user_version = 10;");
     }
   });
 
@@ -464,9 +469,12 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         return revoked;
       });
     },
-    markRunRemote(runId) {
-      return db.prepare("UPDATE runs SET remote = 1 WHERE id = ? AND status = 'queued' AND worker_id IS NULL")
-        .run(runId).changes > 0;
+    markRunRemote(runId, binding = null) {
+      const approvedPlan = binding?.approvedPlan ?? null;
+      const planScopeDigest = binding?.planScopeDigest ?? null;
+      return db.prepare(`UPDATE runs SET remote = 1, approved_plan_run_id = ?, approved_plan_sha256 = ?, plan_scope_digest = ?
+        WHERE id = ? AND status = 'queued' AND worker_id IS NULL`)
+        .run(approvedPlan?.runId ?? null, approvedPlan?.sha256 ?? null, planScopeDigest, runId).changes > 0;
     },
     claimRun(workerId, leaseSeconds) {
       return transaction(() => {
@@ -483,10 +491,17 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
           const candidate = runFromRow(row);
           if (!workerSupportsRun(capabilities, candidate.productSlug, candidate.mode, candidate.route)) continue;
           const leaseId = randomUUID();
+          const stamp = now();
           const leaseExpiresAt = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-          const claimed = db.prepare(`UPDATE runs SET worker_id = ?, lease_id = ?, lease_expires_at = ?
-            WHERE id = ? AND worker_id IS NULL AND status = 'queued' RETURNING *`).get(workerId, leaseId, leaseExpiresAt, candidate.id);
-          if (claimed) return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt } satisfies RunLease;
+          const claimed = db.prepare(`UPDATE runs SET worker_id = ?, lease_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?)
+            WHERE id = ? AND worker_id IS NULL AND status = 'queued' RETURNING *`).get(workerId, leaseId, leaseExpiresAt, stamp, candidate.id);
+          if (claimed) {
+            const approvedPlan = claimed.approved_plan_run_id && claimed.approved_plan_sha256
+              ? { runId: claimed.approved_plan_run_id as string, sha256: claimed.approved_plan_sha256 as string }
+              : null;
+            const planScopeDigest = (claimed.plan_scope_digest as string | null) ?? null;
+            return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt, approvedPlan, planScopeDigest } satisfies RunLease;
+          }
         }
         return null;
       });
@@ -495,13 +510,73 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
       db.prepare(`UPDATE runs SET lease_expires_at = ? WHERE worker_id = ? AND status IN (${activeStatusesSql})`)
         .run(new Date(Date.now() + leaseSeconds * 1000).toISOString(), workerId);
     },
+    touchWorkerLease(workerId, runId, leaseId, leaseSeconds) {
+      return transaction(() => {
+        sweepLeases();
+        const row = db.prepare("SELECT worker_id, lease_id, status FROM runs WHERE id = ?").get(runId);
+        if (!row || row.worker_id !== workerId || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
+          return false;
+        }
+        db.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run(new Date(Date.now() + leaseSeconds * 1000).toISOString(), runId);
+        return true;
+      });
+    },
+    getWorkerRunControl(workerId, runId, leaseId) {
+      return transaction(() => {
+        sweepLeases();
+        const row = db.prepare("SELECT worker_id, lease_id, status, cancel_requested_at, lease_expires_at FROM runs WHERE id = ?").get(runId);
+        if (!row || row.worker_id !== workerId || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
+          return null;
+        }
+        return {
+          cancel: row.cancel_requested_at !== null,
+          leaseExpiresAt: row.lease_expires_at as string
+        };
+      });
+    },
+    failClaimedRun(workerId, runId, leaseId, status, error) {
+      return transaction(() => {
+        sweepLeases();
+        const row = db.prepare("SELECT card_id, mode, worker_id, lease_id, status FROM runs WHERE id = ?").get(runId);
+        if (!row || row.worker_id !== workerId || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
+          return false;
+        }
+        const stamp = now();
+        db.prepare("UPDATE runs SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(status, error, stamp, runId);
+        db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = NULL, latest_error = ?,
+          plan_approval = 'none', plan_run_id = NULL, bundle_card_id = NULL, size_exception_json = NULL, updated_at = ? WHERE id = ?`)
+          .run(status, error, stamp, row.card_id as string);
+        const card = getCard(row.card_id as string);
+        if (card) {
+          const entry = {
+            productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "run_finished",
+            summary: `${row.mode} run ${status}: ${error}`,
+            runStatus: status, verdict: null, prUrl: null
+          };
+          db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?)").run(
+            randomUUID(), card.productSlug, card.id, JSON.stringify(entry), stamp
+          );
+        }
+        appendEvent(runId, "phase", { status, message: error });
+        appendEvent(runId, "done", { status, verdict: null, error });
+        return true;
+      });
+    },
     getRunLease(runId) {
-      const row = db.prepare("SELECT remote, worker_id, lease_id, lease_expires_at FROM runs WHERE id = ?").get(runId);
-      return row ? {
+      const row = db.prepare(`SELECT remote, worker_id, lease_id, lease_expires_at,
+        approved_plan_run_id, approved_plan_sha256, plan_scope_digest FROM runs WHERE id = ?`).get(runId);
+      if (!row) return null;
+      const approvedPlan = row.approved_plan_run_id && row.approved_plan_sha256
+        ? { runId: row.approved_plan_run_id as string, sha256: row.approved_plan_sha256 as string }
+        : null;
+      return {
         remote: Boolean(row.remote),
         workerId: row.worker_id as string | null, leaseId: row.lease_id as string | null,
-        leaseExpiresAt: row.lease_expires_at as string | null
-      } : null;
+        leaseExpiresAt: row.lease_expires_at as string | null,
+        approvedPlan,
+        planScopeDigest: (row.plan_scope_digest as string | null) ?? null
+      };
     },
     recordWorkerProgress(workerId, runId, leaseId, seq, events, status, leaseSeconds) {
       return transaction(() => {
@@ -531,18 +606,61 @@ export function createStore(filename = "data/factory.sqlite"): SqliteStore {
         const row = db.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
         if (!row || row.worker_id !== workerId) return "stale_result" as const;
         if (row.result_id === resultId) return "duplicate" as const;
-        if (row.result_id || row.lease_id !== leaseId || !activeStatuses.has(row.status as string) ||
-          row.base_sha !== result.baseSha) return "stale_result" as const;
+        if (row.result_id || row.lease_id !== leaseId || !activeStatuses.has(row.status as string)) {
+          return "stale_result" as const;
+        }
+        if (row.base_sha && row.base_sha !== result.baseSha) return "stale_result" as const;
+        // Mode-appropriate terminal transitions only.
+        if (row.mode === "plan" && result.status === "pr_ready") return "stale_result" as const;
+        if (row.mode === "build" && result.status === "planned") return "stale_result" as const;
         // Cancellation only permits an acknowledgement, never a late success or other terminal outcome.
         if (row.cancel_requested_at && (result.status !== "failed" || result.error !== "cancelled")) {
           return "stale_result" as const;
         }
+        // A pinned approved plan must be echoed back unchanged on completion and never mismatched.
+        if (row.approved_plan_sha256) {
+          const echoed = result.approvedPlanSha256 ?? null;
+          if (result.status === "pr_ready" && echoed !== row.approved_plan_sha256) return "stale_result" as const;
+          if (echoed !== null && echoed !== row.approved_plan_sha256) return "stale_result" as const;
+        }
         if (String(row.lease_expires_at) <= now()) return "stale_result" as const;
         const stamp = now();
-        db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, error = ?, finished_at = ?
-          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, result.error, stamp, runId);
-        db.prepare("UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?, updated_at = ? WHERE id = ?")
-          .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
+        const nextBaseSha = row.base_sha ? row.base_sha as string : result.baseSha;
+        const nextPlanDigest = result.planDigest ?? (row.plan_digest as string | null);
+        db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, base_sha = ?, plan_digest = ?, error = ?, finished_at = ?
+          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, nextBaseSha, nextPlanDigest, result.error, stamp, runId);
+        if (result.status === "planned") {
+          db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
+            plan_approval = 'pending', plan_run_id = ?, bundle_card_id = NULL, size_exception_json = NULL, updated_at = ? WHERE id = ?`)
+            .run(result.status, result.verdict, result.error, runId, stamp, row.card_id as string);
+        } else if (result.status === "pr_ready") {
+          db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
+            plan_approval = 'none', plan_run_id = NULL, bundle_card_id = NULL, size_exception_json = NULL, updated_at = ? WHERE id = ?`)
+            .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
+        } else if (result.status === "blocked" && row.mode === "plan") {
+          db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
+            size_exception_json = NULL, updated_at = ? WHERE id = ?`)
+            .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
+        } else {
+          db.prepare("UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?, updated_at = ? WHERE id = ?")
+            .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
+        }
+        const card = getCard(row.card_id as string);
+        if (card) {
+          const entry = {
+            productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "run_finished",
+            summary: result.error ? `${row.mode} run ${result.status}: ${result.error}` : `${row.mode} run ${result.status}`,
+            runStatus: result.status, verdict: result.verdict, prUrl: null
+          };
+          db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?)").run(
+            randomUUID(), card.productSlug, card.id, JSON.stringify(entry), stamp
+          );
+        }
+        if (result.status === "planned" || result.status === "pr_ready" || result.status === "blocked") {
+          const message = result.status === "planned" ? "Plan Card ready for approval."
+            : result.status === "blocked" ? result.error : "PR preview ready.";
+          appendEvent(runId, "phase", { status: result.status, message });
+        }
         appendEvent(runId, "done", { status: result.status, verdict: result.verdict, error: result.error });
         return "accepted" as const;
       });
