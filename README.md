@@ -111,7 +111,7 @@ Infinite Arms Core runs locally on a workstation, inside Docker Compose (bound t
 
 See **[docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)** for step-by-step deployment guides and Resend digest configuration.
 
-Experimental opt-in remote workers are described in **[docs/WORKER_CONTRACT.md](docs/WORKER_CONTRACT.md)** and [the self-hosting guide](docs/SELF_HOSTING.md). The single-host path remains the default.
+Experimental opt-in remote workers are described in **[docs/WORKER_CONTRACT.md](docs/WORKER_CONTRACT.md)** and [the self-hosting guide](docs/SELF_HOSTING.md). The single-host path remains the default. The staged move to a coordinator host is planned in **[docs/CUTOVER_PLAN.md](docs/CUTOVER_PLAN.md)**.
 
 ## Security, Contributing & License
 
