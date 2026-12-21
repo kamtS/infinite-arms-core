@@ -101,7 +101,7 @@ export function createHttp({
     }
     next();
   });
-  const workers = workersEnabled ? workerRoutes(store) : null;
+  const workers = workersEnabled ? workerRoutes(store, orchestrator) : null;
   if (workers) api.use("/worker/v1", express.json({ limit: "256kb" }), workers.worker);
   if (remote) api.use(requireBearer(remote));
   api.use(express.json({ limit: "256kb" }));

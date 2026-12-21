@@ -17,6 +17,12 @@ export function text(value: unknown, name: string, allowEmpty = false): string {
   return value;
 }
 
+export function shaText(value: unknown, name: string): string {
+  const valueStr = text(value, name);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(valueStr)) invalidBody(`Enter a valid ${name}.`);
+  return valueStr;
+}
+
 export function oneOf<T extends string>(value: unknown, choices: readonly T[], name: string): T {
   if (typeof value !== "string" || !choices.includes(value as T)) invalidBody(`Choose a valid ${name}.`);
   return value as T;

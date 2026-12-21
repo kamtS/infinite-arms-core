@@ -1,13 +1,18 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type RequestHandler } from "express";
-import type { RunStatus } from "@infinite-arms/shared";
+import { isActiveRunStatus, type ArtifactName, type RunStatus } from "@infinite-arms/shared";
+import { planDigest, planScopeDigest } from "../orchestrator/artifacts.js";
+import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
+import { evaluatePaths } from "../orchestrator/protect.js";
+import { parseVerdict } from "../orchestrator/verdict.js";
 import { redactTokens } from "../store/redact.js";
-import type { FactoryStore, WorkerRecord } from "../contracts.js";
+import type { FactoryStore, Orchestrator, WorkerRecord } from "../contracts.js";
 import { FactoryHttpError } from "./errors.js";
-import { bodyFields, invalidBody, oneOf, text } from "./validation.js";
+import { bodyFields, invalidBody, oneOf, shaText, strings, text } from "./validation.js";
 
 const PROTOCOL = 1;
 const LEASE_SECONDS = 90;
+const ARTIFACT_NAMES = ["plan", "diff", "verification", "verdict", "pr_preview"] as const satisfies readonly ArtifactName[];
 const PROGRESS_STATUSES = ["planning", "building", "verifying", "reviewing"] as const satisfies readonly RunStatus[];
 const RESULT_STATUSES = ["planned", "pr_ready", "failed", "blocked"] as const satisfies readonly RunStatus[];
 const ENROLMENT_MS = 15 * 60 * 1000;
@@ -43,7 +48,7 @@ function requireWorker(store: FactoryStore): RequestHandler {
   };
 }
 
-export function workerRoutes(store: FactoryStore) {
+export function workerRoutes(store: FactoryStore, orchestrator?: Orchestrator) {
   const worker = express.Router();
   const admin = express.Router();
 
@@ -83,25 +88,109 @@ export function workerRoutes(store: FactoryStore) {
     bodyFields(req.body, ["workerId"]);
     const caller = res.locals.worker as WorkerRecord;
     if (req.body?.workerId !== caller.id) throw new FactoryHttpError(403, "worker_mismatch", "Worker ID does not match token.");
-    const lease = store.claimRun(caller.id, LEASE_SECONDS);
-    if (!lease) {
-      res.status(204).end();
+    while (true) {
+      const lease = store.claimRun(caller.id, LEASE_SECONDS);
+      if (!lease) {
+        res.status(204).end();
+        return;
+      }
+      const { run } = lease;
+      const card = store.getCard(run.cardId)!;
+      const manifest = store.getProduct(run.productSlug)!.manifest;
+      if (lease.planScopeDigest && planScopeDigest(card, manifest) !== lease.planScopeDigest) {
+        store.failClaimedRun(
+          caller.id, run.id, lease.leaseId, "blocked",
+          "Card scope changed during the run. Generate a fresh Plan Card."
+        );
+        continue;
+      }
+      const pathAudit = evaluatePaths(card.paths, manifest.rules.protected);
+      if (pathAudit.denied.length || (pathAudit.planOnly.length && run.mode !== "plan")) {
+        const hit = pathAudit.denied[0] ?? pathAudit.planOnly[0]!;
+        store.failClaimedRun(
+          caller.id, run.id, lease.leaseId, "blocked",
+          `Protected path is off limits: ${hit.path} — ${hit.reason}`
+        );
+        continue;
+      }
+      let approvedPlan: { runId: string; sha256: string; content: string } | null = null;
+      if (lease.approvedPlan) {
+        let content: string | null = null;
+        try {
+          content = orchestrator?.readArtifact(lease.approvedPlan.runId, "plan") ?? null;
+        } catch {
+          content = null;
+        }
+        const planRun = store.getRun(lease.approvedPlan.runId);
+        const intact = Boolean(
+          content &&
+          card.planRunId === lease.approvedPlan.runId &&
+          planRun?.planDigest &&
+          hash(content) === lease.approvedPlan.sha256 &&
+          planRun.planDigest === planDigest(card, manifest, content)
+        );
+        if (!intact) {
+          store.failClaimedRun(
+            caller.id, run.id, lease.leaseId, "blocked",
+            "The approved Plan Card is missing or changed. Generate and approve a fresh plan."
+          );
+          continue;
+        }
+        approvedPlan = { runId: lease.approvedPlan.runId, sha256: lease.approvedPlan.sha256, content: content! };
+      }
+      const phases = run.mode === "plan"
+        ? ["planning"]
+        : run.mode === "build"
+          ? ["building", "verifying", "reviewing"]
+          : manifest.rules.requirePlanApproval && !approvedPlan
+            ? ["planning"]
+            : approvedPlan
+              ? ["building", "verifying", "reviewing"]
+              : ["planning", "building", "verifying", "reviewing"];
+      res.json({
+        protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
+        mode: run.mode, dryRun: run.dryRun, branch: run.branch, phases,
+        product: { slug: run.productSlug, baseRef: manifest.product.defaultBranch, baseSha: run.baseSha },
+        card: { id: card.id, boardId: card.boardId, kind: card.kind, title: card.title, body: card.body, paths: card.paths },
+        approvedPlan,
+        route: run.route,
+        rules: { protected: manifest.rules.protected, denyCommands: manifest.rules.denyCommands, verify: manifest.verify }
+      });
       return;
     }
-    const { run } = lease;
-    const card = store.getCard(run.cardId)!;
-    const manifest = store.getProduct(run.productSlug)!.manifest;
-    res.json({
-      protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
-      mode: run.mode, dryRun: run.dryRun, branch: run.branch,
-      product: { slug: run.productSlug, baseSha: run.baseSha },
-      card: { id: card.id, kind: card.kind, title: card.title, body: card.body, paths: card.paths },
-      route: run.route,
-      rules: { protected: manifest.rules.protected, denyCommands: manifest.rules.denyCommands, verify: manifest.verify }
-    });
   });
 
   const leaseLost = () => new FactoryHttpError(409, "lease_lost", "This run is no longer leased to this worker.");
+
+  worker.get("/runs/:id/control", (req, res) => {
+    const caller = res.locals.worker as WorkerRecord;
+    const leaseId = text(req.query.leaseId, "lease ID");
+    const control = store.getWorkerRunControl(caller.id, req.params.id, leaseId);
+    if (!control) throw leaseLost();
+    res.json({ protocol: PROTOCOL, cancel: control.cancel, leaseExpiresAt: control.leaseExpiresAt });
+  });
+
+  worker.post("/runs/:id/artifacts/:name", (req, res) => {
+    const name = oneOf(req.params.name, ARTIFACT_NAMES, "artifact name");
+    const body = bodyFields(req.body, ["leaseId", "content"]);
+    const caller = res.locals.worker as WorkerRecord;
+    const leaseId = text(body.leaseId, "lease ID");
+    const content = text(body.content, "artifact content", true);
+    if (!orchestrator?.writeArtifact) {
+      throw new FactoryHttpError(501, "artifacts_unavailable", "Artifact uploads are not configured on this coordinator.");
+    }
+    const saved = store.transaction(() => {
+      if (!store.touchWorkerLease(caller.id, req.params.id, leaseId, LEASE_SECONDS)) return null;
+      return orchestrator.writeArtifact!(req.params.id, name, content);
+    });
+    if (saved === null) throw leaseLost();
+    res.json({
+      protocol: PROTOCOL,
+      name,
+      bytes: Buffer.byteLength(saved, "utf8"),
+      cancel: store.listCancelRequests(caller.id).includes(req.params.id)
+    });
+  });
 
   worker.post("/runs/:id/progress", (req, res) => {
     const body = bodyFields(req.body, ["leaseId", "seq", "events", "status"]);
@@ -125,19 +214,106 @@ export function workerRoutes(store: FactoryStore) {
   });
 
   worker.post("/runs/:id/result", (req, res) => {
-    const body = bodyFields(req.body, ["resultId", "leaseId", "status", "verdict", "headSha", "baseSha", "error"]);
+    const body = bodyFields(req.body, [
+      "resultId", "leaseId", "status", "verdict", "headSha", "baseSha", "error", "approvedPlanSha256", "changed"
+    ]);
     const caller = res.locals.worker as WorkerRecord;
+    const status = oneOf(body.status, RESULT_STATUSES, "status");
     const verdict = body.verdict === null || body.verdict === undefined ? null : oneOf(body.verdict, ["PASS", "FAIL"] as const, "verdict");
-    const headSha = body.headSha === null || body.headSha === undefined ? null : text(body.headSha, "head SHA");
-    const error = body.error === null || body.error === undefined ? null : text(body.error, "error", true).slice(0, 2_000);
-    const outcome = store.recordWorkerResult(
-      caller.id, req.params.id, text(body.leaseId, "lease ID"), text(body.resultId, "result ID"), {
-        status: oneOf(body.status, RESULT_STATUSES, "status"), verdict, headSha, baseSha: text(body.baseSha, "base SHA"),
-        error: error === null ? null : redactTokens(error)
+    const headSha = body.headSha === null || body.headSha === undefined ? null : shaText(body.headSha, "head SHA");
+    const baseSha = shaText(body.baseSha, "base SHA");
+    const error = body.error === null || body.error === undefined ? null : redactTokens(text(body.error, "error", true)).slice(0, 2_000);
+    const approvedPlanSha256 = body.approvedPlanSha256 === null || body.approvedPlanSha256 === undefined
+      ? null : text(body.approvedPlanSha256, "approved plan SHA-256");
+    const changed = body.changed === undefined ? undefined : strings(body.changed, "changed files");
+    const leaseId = text(body.leaseId, "lease ID");
+    const resultId = text(body.resultId, "result ID");
+
+    const result = store.transaction(() => {
+      store.expireLeases();
+      const existing = store.getRun(req.params.id);
+      const lease = store.getRunLease(req.params.id);
+      const activeForCaller = Boolean(
+        existing && isActiveRunStatus(existing.status) && lease?.workerId === caller.id && lease.leaseId === leaseId
+      );
+      const cancelRequested = activeForCaller && store.listCancelRequests(caller.id).includes(req.params.id);
+      let computedPlanDigest: string | null = null;
+      let recordedStatus: RunStatus = status;
+      let recordedError: string | null = error;
+      if (existing && activeForCaller && !cancelRequested) {
+        const product = store.getProduct(existing.productSlug);
+        const card = store.getCard(existing.cardId);
+        if ((status === "planned" || status === "pr_ready") && lease?.planScopeDigest && card && product) {
+          if (planScopeDigest(card, product.manifest) !== lease.planScopeDigest) {
+            throw new FactoryHttpError(409, "scope_changed", "Card scope changed during the run. Generate a fresh Plan Card.");
+          }
+        }
+        if (status === "pr_ready") {
+          if (verdict !== "PASS") {
+            throw new FactoryHttpError(409, "review_required", "A pr_ready result requires VERDICT: PASS.");
+          }
+          if (!headSha || headSha === baseSha) {
+            throw new FactoryHttpError(409, "invalid_result", "A pr_ready result requires a headSha distinct from baseSha.");
+          }
+          if (!changed || changed.length === 0) {
+            throw new FactoryHttpError(409, "changed_required", "A pr_ready result must list the changed files.");
+          }
+          if (product) {
+            const audit = evaluatePaths(changed, product.manifest.rules.protected);
+            if (audit.denied.length || audit.planOnly.length) {
+              const hit = audit.denied[0] ?? audit.planOnly[0]!;
+              throw new FactoryHttpError(409, "protected_path", `Protected path cannot be accepted: ${hit.path} — ${hit.reason}`);
+            }
+            if (product.manifest.rules.requirePlanApproval && !lease?.approvedPlan) {
+              throw new FactoryHttpError(409, "plan_approval_required", "Plan approval is required before reporting pr_ready.");
+            }
+          }
+          if (lease?.approvedPlan && card && product) {
+            const planRun = store.getRun(lease.approvedPlan.runId);
+            const planContent = orchestrator?.readArtifact(lease.approvedPlan.runId, "plan") ?? null;
+            const intact = Boolean(
+              card.planRunId === lease.approvedPlan.runId &&
+              planRun?.planDigest &&
+              planContent &&
+              planRun.planDigest === planDigest(card, product.manifest, planContent)
+            );
+            if (!intact) {
+              throw new FactoryHttpError(409, "plan_changed", "Plan approval changed during the run. Check the Plan Card again.");
+            }
+          }
+          if (orchestrator?.writeArtifact) {
+            const verdictText = orchestrator.readArtifact(req.params.id, "verdict");
+            if (!verdictText || parseVerdict(verdictText) !== "PASS") {
+              throw new FactoryHttpError(409, "review_required", "Upload a verdict artifact with VERDICT: PASS before reporting pr_ready.");
+            }
+          }
+        }
+        if (status === "planned" || (status === "blocked" && existing.mode !== "build")) {
+          const planText = orchestrator?.readArtifact(req.params.id, "plan") ?? null;
+          if (status === "planned" && orchestrator && !planText?.trim()) {
+            throw new FactoryHttpError(409, "plan_required", "Upload a non-empty plan artifact before reporting planned.");
+          }
+          const scopeIntact = !lease?.planScopeDigest ||
+            (Boolean(card && product) && planScopeDigest(card!, product!.manifest) === lease.planScopeDigest);
+          if (planText?.trim() && card && product && scopeIntact) {
+            computedPlanDigest = planDigest(card, product.manifest, planText);
+            if (status === "planned" && planBlocksWork(planText, product.manifest.rules)) {
+              recordedStatus = "blocked";
+              recordedError = planScopeBlockReason(product.manifest.rules);
+            }
+          }
+        }
       }
-    );
-    if (outcome === "stale_result") throw new FactoryHttpError(409, "stale_result", "This result was not accepted and changed nothing.");
-    res.json({ protocol: PROTOCOL, recorded: outcome === "accepted" });
+      const outcome = store.recordWorkerResult(caller.id, req.params.id, leaseId, resultId, {
+        status: recordedStatus, verdict, headSha, baseSha,
+        error: recordedError,
+        planDigest: computedPlanDigest,
+        approvedPlanSha256
+      });
+      return { outcome, status: store.getRun(req.params.id)?.status ?? recordedStatus };
+    });
+    if (result.outcome === "stale_result") throw new FactoryHttpError(409, "stale_result", "This result was not accepted and changed nothing.");
+    res.json({ protocol: PROTOCOL, recorded: result.outcome === "accepted", status: result.status });
   });
 
   admin.post("/enrolments", (req, res) => {

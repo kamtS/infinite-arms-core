@@ -1,14 +1,16 @@
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { extractPlanPaths, parsePlanSize, planInputsChanged, suggestBundles, type Card, type ColumnId, type RouteRole, type Run, type RunStatus } from "@infinite-arms/shared";
+import { canonicalVendor, extractPlanPaths, parsePlanSize, planInputsChanged, suggestBundles, type Card, type ColumnId, type RouteRole, type Run, type RunStatus } from "@infinite-arms/shared";
 import type { FactoryStore, GithubGateway, Orchestrator, ProviderRegistry, RunEventRecord, StartRunOptions } from "../contracts.js";
 import { sanitizeOutput } from "../providers/cli.js";
-import { createArtifacts, planDigest } from "./artifacts.js";
+import { createArtifacts, planDigest, planScopeDigest } from "./artifacts.js";
 import { createDelivery } from "./delivery.js";
 import { createPhases } from "./phases.js";
 import { planBlocksWork, planScopeBlockReason } from "./plan-scope.js";
 import { checkPrLimit, checkRoutes, needsSignoff, openRemotePrs, resolveCheckout } from "./preflight.js";
+import { evaluatePaths } from "./protect.js";
 import { reserveRun } from "./reservation.js";
 import { checkCancelled, Halt, OrchestratorError, type RunState } from "./state.js";
 import { createWorktree, linkDependencies, removeWorktree } from "./worktree.js";
@@ -301,8 +303,80 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
     }, cardId, options);
     const id = state.run.id;
     if (options.remote) {
+      const blockRemote = (reason: string) => {
+        finish(state, "blocked", reason);
+        return store.getRun(id) ?? state.run;
+      };
+      const { card, manifest, run } = state;
+      const { rules } = manifest;
+      const paths = evaluatePaths(card.paths, rules.protected);
+      const hit = paths.denied[0];
+      if (hit) return blockRemote(`Protected path is off limits: ${hit.path} — ${hit.reason}`);
+      if (paths.planOnly.length && run.mode !== "plan") {
+        return blockRemote(`Protected path requires human approval (plan-only): ${paths.planOnly[0]!.reason}`);
+      }
+      if (run.mode !== "plan" && card.bundleCardId) {
+        return blockRemote("Bundled cards are not yet supported on remote workers. Clear the bundle or run locally.");
+      }
+      const b = card.route.builder.provider;
+      const r = card.route.reviewer.provider;
+      if (run.mode !== "plan" && b !== "demo" && canonicalVendor(b) === canonicalVendor(r)) {
+        return blockRemote(`Builder (${b}) and reviewer (${r}) are the same vendor (${canonicalVendor(b)}). Pick a reviewer from a different vendor for an independent review.`);
+      }
+      if (!demo) {
+        const required: RouteRole[] = run.mode === "plan" ? ["planner"]
+          : run.mode === "build" ? ["builder", "reviewer"] : ["planner", "builder", "reviewer"];
+        for (const role of required) {
+          if (run.route[role].provider === "demo") {
+            return blockRemote("A live run cannot use a simulated provider.");
+          }
+        }
+      }
+      if (run.mode === "build" && rules.requirePlanApproval && card.planApproval !== "approved") {
+        return blockRemote("Plan approval required: approve this card's Plan Card before starting a build.");
+      }
+      if (run.mode !== "plan" && (run.mode === "build" || !rules.requirePlanApproval || card.planApproval === "approved")) {
+        try {
+          checkPrLimit(state, store.countOpenPrCards(card.productSlug), 0, store.countActiveBuilds(card.productSlug));
+        } catch (err) {
+          if (err instanceof Halt) return blockRemote(err.message);
+          throw err;
+        }
+      }
+      let approvedPlan: { runId: string; sha256: string } | null = null;
+      if (run.mode !== "plan" && card.planApproval === "approved") {
+        const planText = artifacts.currentPlan(card);
+        if (!planText && rules.requirePlanApproval) {
+          store.updateCard(card.id, { planApproval: "none", planRunId: null });
+          return blockRemote("The approved Plan Card is missing or changed. Generate and approve a fresh plan.");
+        }
+        if (planText && planBlocksWork(planText, rules, card)) {
+          return blockRemote(planScopeBlockReason(rules));
+        }
+        if (planText && card.planRunId) {
+          approvedPlan = {
+            runId: card.planRunId,
+            sha256: createHash("sha256").update(planText).digest("hex")
+          };
+        }
+      }
+      const scopeDigest = planScopeDigest(card, manifest);
       // Pinned to a worker by the claim API. The coordinator never executes it, and no local fallback happens.
-      if (!store.markRunRemote(id)) throw new OrchestratorError("Run could not be queued for a worker.", "remote_unavailable", 409);
+      const outcome = store.transaction(() => {
+        const current = store.getCard(card.id);
+        if (!current || store.getActiveRunForCard(card.id)?.id !== id) return "lost" as const;
+        if (planInputsChanged(card, current)) return "scope_changed" as const;
+        if (approvedPlan && (current.planApproval !== "approved" || current.planRunId !== approvedPlan.runId)) {
+          return "approval_changed" as const;
+        }
+        if (!store.markRunRemote(id, { approvedPlan, planScopeDigest: scopeDigest })) return "lost" as const;
+        // Spend approval when queuing an approved remote build, just like local beginBuild.
+        if (approvedPlan) store.updateCard(card.id, { planApproval: "pending" });
+        return "queued" as const;
+      });
+      if (outcome === "scope_changed") return blockRemote("Card scope changed during the run. Generate a fresh Plan Card.");
+      if (outcome === "approval_changed") return blockRemote("Plan approval changed before the build. Check the Plan Card again.");
+      if (outcome === "lost") throw new OrchestratorError("Run could not be queued for a worker.", "remote_unavailable", 409);
       emit(id, "phase", { status: "queued", message: "Waiting for a remote worker to claim this run." });
       return store.getRun(id) ?? state.run;
     }
@@ -369,6 +443,7 @@ export function createOrchestrator(deps: OrchestratorDeps): FactoryOrchestrator 
   return {
     startRun, cancelRun, cancelAllActiveRuns, drainActiveRuns, subscribe, waitForRun, runsDir,
     getRunArtifacts: artifacts.getRunArtifacts, readArtifact: artifacts.readArtifact,
+    writeArtifact: artifacts.writeRunArtifact,
     isPlanCurrent: card => artifacts.currentPlan(card) !== null,
     pendingPlanForCard: card => artifacts.currentPlan(card),
     splittablePlanForCard: card => artifacts.splittablePlan(card),

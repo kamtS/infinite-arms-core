@@ -3,7 +3,7 @@ import { isActiveRunStatus, type ArtifactName, type Run } from "@infinite-arms/s
 import type { FactoryStore, Orchestrator, RunEventRecord, StartRunOptions } from "../contracts.js";
 import { cleanEventData, redactTokens } from "../store/redact.js";
 import { asyncRoute, FactoryHttpError, notFound } from "./errors.js";
-import { bodyFields, invalidBody, oneOf } from "./validation.js";
+import { bodyFields, invalidBody, oneOf, shaText } from "./validation.js";
 
 const artifacts: ArtifactName[] = ["plan", "diff", "verification", "verdict", "pr_preview"];
 
@@ -24,7 +24,7 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, worke
   router.post("/cards/:cardId/runs", asyncRoute<{ cardId: string }>(async (req, res) => {
     const cardId = req.params.cardId;
     if (!store.getCard(cardId)) notFound("Card");
-    const body = bodyFields(req.body, ["mode", "dryRun", "publishPr", "remote"]);
+    const body = bodyFields(req.body, ["mode", "dryRun", "publishPr", "remote", "baseSha"]);
     const options: StartRunOptions = {};
     if (body.mode !== undefined) options.mode = oneOf(body.mode, ["plan", "build", "full"] as const, "run mode");
     for (const field of ["dryRun", "publishPr", "remote"] as const) {
@@ -32,6 +32,10 @@ export function runRoutes(store: FactoryStore, orchestrator: Orchestrator, worke
       if (value === undefined) continue;
       if (typeof value !== "boolean") invalidBody(`${field} must be a boolean.`);
       options[field] = value;
+    }
+    if (body.baseSha !== undefined) {
+      if (!options.remote) invalidBody("baseSha is only accepted for remote runs.");
+      options.baseSha = shaText(body.baseSha, "base SHA");
     }
     if (options.remote && !workersEnabled) {
       throw new FactoryHttpError(409, "workers_disabled", "Remote workers are not enabled on this coordinator.");
