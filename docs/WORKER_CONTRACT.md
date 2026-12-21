@@ -1,6 +1,6 @@
 # Remote Worker Contract (draft)
 
-Status: draft for agreement. No code implements this yet. Remote workers are opt-in. The single-host default does not change.
+Status: experimental implementation in Core; this contract also records intended behavior that is still being completed. Remote workers are opt-in. The single-host default does not change.
 
 ## Goal
 

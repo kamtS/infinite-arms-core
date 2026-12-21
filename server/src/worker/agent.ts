@@ -1075,7 +1075,6 @@ export function createWorkerAgent(options: WorkerAgentOptions) {
           resolve();
         };
         const timer = setTimeout(finish, ms);
-        timer.unref?.();
         loopController.signal.addEventListener("abort", finish, { once: true });
         wakeWaiter = finish;
       });
