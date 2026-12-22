@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type {
   ArtifactName,
   CardKind,
@@ -7,7 +8,7 @@ import type {
   RunStatus,
   VerifyProfile
 } from "@infinite-arms/shared";
-import { sanitizeOutput } from "../redact.js";
+import { redactPrivatePaths, sanitizeOutput } from "../redact.js";
 
 const PROTOCOL = 1;
 const TIMEOUT_MS = 30_000;
@@ -109,7 +110,12 @@ export async function enrolWorker(
  * redacted first (the coordinator redacts again), so provider credentials never leave this machine.
  */
 export function createWorkerClient(options: WorkerClientOptions, workerId: string, token: string) {
-  const clean = (text: string) => sanitizeOutput(text, options.env);
+  const home = options.env?.HOME?.trim() || options.env?.USERPROFILE?.trim() || homedir();
+  const clean = (text: string) => {
+    let out = sanitizeOutput(text, options.env);
+    if (token.length >= 6) out = out.replaceAll(token, "[redacted]");
+    return redactPrivatePaths(out, { home });
+  };
   const run = (id: string) => `/runs/${encodeURIComponent(id)}`;
   return {
     heartbeat: (capabilities: Record<string, unknown>, activeRunIds: string[] = []) =>

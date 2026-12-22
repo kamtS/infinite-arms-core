@@ -14,6 +14,7 @@ import { createStore } from "../../server/src/store/db.js";
 import { createWorkerClient, enrolWorker, WorkerApiError } from "../../server/src/worker/client.js";
 
 const FAKE_SECRET = ["gh", "p_"].join("") + "workerlocalsecret123456";
+const FAKE_HOME = "/Users/example-worker";
 const TOKEN = "remote-test-token-0123456789abcdef";
 const manifest = buildDefaultManifest({
   slug: "work", name: "Work", repo: "test/work", checkout: "/tmp/work", defaultBranch: "main"
@@ -68,7 +69,7 @@ afterEach(async () => {
 async function enrol(name: string) {
   const enrolment = await request(baseUrl).post("/api/workers/enrolments").set("Authorization", `Bearer ${TOKEN}`).send({}).expect(201);
   const creds = await enrolWorker({ baseUrl }, enrolment.body.token, name, capabilities);
-  return { creds, client: createWorkerClient({ baseUrl, env: { GITHUB_TOKEN: FAKE_SECRET } }, creds.workerId, creds.token) };
+  return { creds, client: createWorkerClient({ baseUrl, env: { GITHUB_TOKEN: FAKE_SECRET, HOME: FAKE_HOME } }, creds.workerId, creds.token) };
 }
 
 function queueRemoteRun() {
@@ -100,13 +101,24 @@ describe("worker client", () => {
     queueRemoteRun();
     const { leaseId } = (await w.client.claim())!;
     const secret = FAKE_SECRET;
-    await w.client.progress("run", leaseId, 1, [{ role: "builder", stream: "stdout", text: `push with ${secret}` }], "building");
+    await w.client.progress(
+      "run",
+      leaseId,
+      1,
+      [{ role: "builder", stream: "stdout", text: `push with ${secret} token ${w.creds.token} cfg (${FAKE_HOME}/.codex/config.toml)` }],
+      "building"
+    );
     const logs = JSON.stringify(store.listRunEvents("run"));
     expect(logs).not.toContain(secret);
+    expect(logs).not.toContain(w.creds.token);
+    expect(logs).not.toContain(FAKE_HOME);
     expect(logs).toContain("[redacted]");
-    const result = { resultId: "r1", status: "failed" as const, baseSha: "base", error: `failed using ${secret}` };
+    expect(logs).toContain("~/.codex/config.toml");
+    const result = { resultId: "r1", status: "failed" as const, baseSha: "base", error: `failed using ${secret} and ${w.creds.token} in ${FAKE_HOME}/repo` };
     await w.client.result("run", leaseId, result);
     expect(store.getRun("run")?.error).not.toContain(secret);
+    expect(store.getRun("run")?.error).not.toContain(w.creds.token);
+    expect(store.getRun("run")?.error).not.toContain(FAKE_HOME);
   });
 
   it("surfaces seq gaps, lost leases, stale results and idempotent retries as typed errors", async () => {
