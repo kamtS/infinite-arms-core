@@ -345,5 +345,14 @@ describe("Antigravity", () => {
     const result = await reg.run(ctx({ provider: "antigravity" }));
     expect(result.ok).toBe(false);
     expect(result.output).not.toContain("PASS");
+    expect(result.output).toContain("result status ERROR");
+  });
+
+  it("says why a run ended without a terminal result", async () => {
+    const bin = fakeBin("agy-trunc", 'console.log(JSON.stringify({event:"step_update",text:"VERDICT: PASS"}))');
+    const reg = createProviders({ ...BASE_ENV, FACTORY_ANTIGRAVITY_BIN: bin });
+    const result = await reg.run(ctx({ provider: "antigravity" }));
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain('last event was "step_update" after 1 line(s)');
   });
 });
