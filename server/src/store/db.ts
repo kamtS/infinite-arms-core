@@ -6,7 +6,7 @@ import type { SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { ACTIVE_RUN_STATUSES, cardMatchesBoard, planInputsChanged, type BoardDef, type BoardWithCounts, type Card, type FactoryManifest, type RouteConfig, type RouteRole, type Run, type RunLeaseState, type WorkerActiveRunSummary, type WorkerStatus, type WorkerSummary } from "@infinite-arms/shared";
 import type { ActivityRecord, FactoryStore, OutboxRecord, RunEventRecord, RunLease, WorkerRecord } from "../contracts.js";
 import { cleanEventData } from "./redact.js";
-import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerApprovedPlanMigration, workerCancelMigration, workerLeaseMigration, workerReportMigration } from "./schema.js";
+import { activeStatusesSql, bindPlanMigration, bundleCardMigration, schema, sizeExceptionMigration, supportMetadataMigration, workerApprovedPlanMigration, workerCancelMigration, workerLeaseMigration, workerPublishMigration, workerReportMigration } from "./schema.js";
 
 // Vite 5 strips the node: prefix from built-ins that require it.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -52,7 +52,10 @@ const activeStatuses = new Set<string>(ACTIVE_RUN_STATUSES);
 function runFromRow(row: Row): Run {
   return {
     id: row.id as string, cardId: row.card_id as string, productSlug: row.product_slug as string,
-    mode: row.mode as Run["mode"], dryRun: Boolean(row.dry_run), status: row.status as Run["status"],
+    mode: row.mode as Run["mode"], dryRun: Boolean(row.dry_run),
+    ...(row.publish_pr ? { publishPr: true } : {}),
+    ...(row.branch_pushed ? { branchPushed: true } : {}),
+    status: row.status as Run["status"],
     route: JSON.parse(row.route_json as string), branch: row.branch as string, worktree: row.worktree as string,
     planDigest: row.plan_digest as Run["planDigest"],
     baseSha: row.base_sha as string, headSha: row.head_sha as Run["headSha"], prUrl: row.pr_url as Run["prUrl"],
@@ -160,7 +163,7 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
   let inTransaction = false;
   transaction(() => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-    if (version > 10) throw new Error("This database requires a newer version of Infinite Arms.");
+    if (version > 11) throw new Error("This database requires a newer version of Infinite Arms.");
     db.exec(schema);
     if (version < 2) db.exec(bindPlanMigration);
     if (version < 3) {
@@ -197,6 +200,11 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
       const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "approved_plan_run_id")) db.exec(workerApprovedPlanMigration);
       else db.exec("PRAGMA user_version = 10;");
+    }
+    if (version < 11) {
+      const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "publish_pr")) db.exec(workerPublishMigration);
+      else db.exec("PRAGMA user_version = 11;");
     }
   });
 
@@ -400,10 +408,12 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
     },
     createRun(run) {
       const row = db.prepare(`INSERT INTO runs
-        (id, card_id, product_slug, mode, dry_run, status, route_json, branch, worktree, base_sha, head_sha,
+        (id, card_id, product_slug, mode, dry_run, publish_pr, branch_pushed, status, route_json, branch, worktree, base_sha, head_sha,
           pr_url, verdict, error, started_at, finished_at, created_at, plan_digest)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
-        run.id, run.cardId, run.productSlug, run.mode, Number(run.dryRun), run.status, JSON.stringify(run.route),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`).get(
+        run.id, run.cardId, run.productSlug, run.mode, Number(run.dryRun),
+        Number(Boolean(run.publishPr)), Number(Boolean(run.branchPushed)),
+        run.status, JSON.stringify(run.route),
         run.branch, run.worktree, run.baseSha, run.headSha, run.prUrl, run.verdict, run.error,
         run.startedAt, run.finishedAt, run.createdAt, run.planDigest ?? null
       )!;
@@ -558,7 +568,8 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
               ? { runId: claimed.approved_plan_run_id as string, sha256: claimed.approved_plan_sha256 as string }
               : null;
             const planScopeDigest = (claimed.plan_scope_digest as string | null) ?? null;
-            return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt, approvedPlan, planScopeDigest } satisfies RunLease;
+            const publishPr = Boolean(claimed.publish_pr);
+            return { run: runFromRow(claimed), workerId, leaseId, leaseExpiresAt, approvedPlan, planScopeDigest, publishPr } satisfies RunLease;
           }
         }
         return null;
@@ -623,7 +634,7 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
     },
     getRunLease(runId) {
       const row = db.prepare(`SELECT remote, worker_id, lease_id, lease_expires_at,
-        approved_plan_run_id, approved_plan_sha256, plan_scope_digest FROM runs WHERE id = ?`).get(runId);
+        approved_plan_run_id, approved_plan_sha256, plan_scope_digest, publish_pr FROM runs WHERE id = ?`).get(runId);
       if (!row) return null;
       const approvedPlan = row.approved_plan_run_id && row.approved_plan_sha256
         ? { runId: row.approved_plan_run_id as string, sha256: row.approved_plan_sha256 as string }
@@ -633,7 +644,8 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
         workerId: row.worker_id as string | null, leaseId: row.lease_id as string | null,
         leaseExpiresAt: row.lease_expires_at as string | null,
         approvedPlan,
-        planScopeDigest: (row.plan_scope_digest as string | null) ?? null
+        planScopeDigest: (row.plan_scope_digest as string | null) ?? null,
+        publishPr: Boolean(row.publish_pr)
       };
     },
     recordWorkerProgress(workerId, runId, leaseId, seq, events, status, leaseSeconds) {
@@ -651,11 +663,28 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
         if (nextStatus) appendEvent(runId, "phase", { status: nextStatus });
         db.prepare(`UPDATE runs SET progress_seq = ?, lease_expires_at = ?${nextStatus ? ", status = ?" : ""} WHERE id = ?`)
           .run(...[seq, new Date(Date.now() + leaseSeconds * 1000).toISOString(), ...(nextStatus ? [nextStatus] : []), runId]);
+        let movedToBuilding = false;
         if (nextStatus) {
-          db.prepare("UPDATE cards SET latest_run_status = ?, updated_at = ? WHERE id = ?")
-            .run(nextStatus, now(), row.card_id as string);
+          const stamp = now();
+          const card = getCard(row.card_id as string);
+          if (nextStatus === "building" && row.mode !== "plan" && card && (card.column === "intake" || card.column === "ready")) {
+            movedToBuilding = true;
+            db.prepare('UPDATE cards SET latest_run_status = ?, "column" = \'building\', updated_at = ? WHERE id = ?')
+              .run(nextStatus, stamp, card.id);
+            const entry = {
+              productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "column_change",
+              summary: `Moved to building by factory run ${runId}`,
+              fromColumn: card.column, toColumn: "building"
+            };
+            db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?)").run(
+              randomUUID(), card.productSlug, card.id, JSON.stringify(entry), stamp
+            );
+          } else {
+            db.prepare("UPDATE cards SET latest_run_status = ?, updated_at = ? WHERE id = ?")
+              .run(nextStatus, stamp, row.card_id as string);
+          }
         }
-        return { outcome: "accepted" as const, lastSeq: seq };
+        return { outcome: "accepted" as const, lastSeq: seq, ...(movedToBuilding ? { movedToBuilding } : {}) };
       });
     },
     recordWorkerResult(workerId, runId, leaseId, resultId, result) {
@@ -685,15 +714,20 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
         const stamp = now();
         const nextBaseSha = row.base_sha ? row.base_sha as string : result.baseSha;
         const nextPlanDigest = result.planDigest ?? (row.plan_digest as string | null);
-        db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, base_sha = ?, plan_digest = ?, error = ?, finished_at = ?
-          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, nextBaseSha, nextPlanDigest, result.error, stamp, runId);
+        const branchPushed = Number(Boolean(result.branchPushed));
+        const priorCard = getCard(row.card_id as string);
+        db.prepare(`UPDATE runs SET result_id = ?, status = ?, verdict = ?, head_sha = ?, base_sha = ?, plan_digest = ?, branch_pushed = ?, error = ?, finished_at = ?
+          WHERE id = ?`).run(resultId, result.status, result.verdict, result.headSha, nextBaseSha, nextPlanDigest, branchPushed, result.error, stamp, runId);
+        let movedFrom: Card["column"] | null = null;
         if (result.status === "planned") {
           db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
             plan_approval = 'pending', plan_run_id = ?, bundle_card_id = NULL, size_exception_json = NULL, updated_at = ? WHERE id = ?`)
             .run(result.status, result.verdict, result.error, runId, stamp, row.card_id as string);
         } else if (result.status === "pr_ready") {
+          const shouldMove = priorCard !== null && priorCard.column !== "in_review" && priorCard.column !== "done";
+          if (shouldMove) movedFrom = priorCard.column;
           db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
-            plan_approval = 'none', plan_run_id = NULL, bundle_card_id = NULL, size_exception_json = NULL, updated_at = ? WHERE id = ?`)
+            plan_approval = 'none', plan_run_id = NULL, bundle_card_id = NULL, size_exception_json = NULL${shouldMove ? ', "column" = \'in_review\'' : ""}, updated_at = ? WHERE id = ?`)
             .run(result.status, result.verdict, result.error, stamp, row.card_id as string);
         } else if (result.status === "blocked" && row.mode === "plan") {
           db.prepare(`UPDATE cards SET latest_run_status = ?, latest_verdict = ?, latest_error = ?,
@@ -705,6 +739,16 @@ export function createStore(filename = "data/factory.sqlite", workerQueueTimeout
         }
         const card = getCard(row.card_id as string);
         if (card) {
+          if (movedFrom) {
+            const moveEntry = {
+              productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "column_change",
+              summary: `Moved to in_review by factory run ${runId}`,
+              fromColumn: movedFrom, toColumn: "in_review"
+            };
+            db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?)").run(
+              randomUUID(), card.productSlug, card.id, JSON.stringify(moveEntry), stamp
+            );
+          }
           const entry = {
             productSlug: card.productSlug, cardId: card.id, cardTitle: card.title, kind: "run_finished",
             summary: result.error ? `${row.mode} run ${result.status}: ${result.error}` : `${row.mode} run ${result.status}`,

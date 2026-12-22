@@ -62,6 +62,7 @@ export function reserveRun(deps: ReservationDeps, cardId: string, options: Start
     const run = store.createRun({
       id, cardId, productSlug: card.productSlug, mode,
       dryRun: options.dryRun ?? true,
+      publishPr: !demo && mode !== "plan" && options.publishPr === true,
       status: "queued",
       route: demo ? demoRoute : route,
       branch: `factory/${slugify(card.title) || "card"}-${shortId}`,

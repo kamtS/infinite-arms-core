@@ -20,9 +20,10 @@ export interface WorkerAssignment {
   leaseExpiresAt: string;
   mode: "full" | "plan" | "build";
   dryRun: boolean;
+  publishPr?: boolean;
   branch: string;
   phases: WorkerPhase[];
-  product: { slug: string; baseRef: string; baseSha: string };
+  product: { slug: string; repo?: string; baseRef: string; baseSha: string };
   card: { id: string; boardId: string; kind: CardKind; title: string; body: string; paths: string[] };
   approvedPlan: { runId: string; sha256: string; content: string } | null;
   route: RouteConfig;
@@ -46,6 +47,7 @@ export interface WorkerResult {
   error?: string | null;
   approvedPlanSha256?: string | null;
   changed?: string[];
+  branchPushed?: boolean;
 }
 
 /** A non-2xx reply from the coordinator. `code` is the API error code, such as `lease_lost` or `stale_result`. */
@@ -131,7 +133,7 @@ export function createWorkerClient(options: WorkerClientOptions, workerId: strin
       }).then((out) => out!),
     /** Safe to retry with the same `resultId`: the coordinator records it once. */
     result: (runId: string, leaseId: string, result: WorkerResult) =>
-      call<{ recorded: boolean; status: RunStatus }>(options, "POST", `${run(runId)}/result`, token, {
+      call<{ recorded: boolean; status: RunStatus; prUrl?: string | null }>(options, "POST", `${run(runId)}/result`, token, {
         ...result, leaseId, error: result.error ? clean(result.error) : result.error
       }).then((out) => out!)
   };

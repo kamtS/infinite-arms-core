@@ -43,6 +43,7 @@ function fromGithub(item: RawIssue): GithubIssueRemote {
 class LiveGithubGateway implements GithubGateway {
   readonly mode = "live";
   private readonly publishing = new Map<string, ReturnType<GithubGateway["publishCard"]>>();
+  private readonly creatingPr = new Map<string, Promise<{ prUrl: string | null; created: boolean }>>();
 
   private readonly client: GithubClient;
 
@@ -51,11 +52,11 @@ class LiveGithubGateway implements GithubGateway {
   }
 
   private repoPath(manifest: FactoryManifest): string {
-    const repo = manifest.product.repo;
-    if (repo.split("/").some((part) => part === "." || part === "..")) {
+    const parts = manifest.product.repo.split("/");
+    if (parts.length !== 2 || !parts[0] || !parts[1] || parts.some((part) => part === "." || part === "..")) {
       throw new FactoryHttpError(400, "invalid_manifest", "Use a GitHub owner and repository name.");
     }
-    return `repos/${repo}`;
+    return `repos/${parts[0]}/${parts[1]}`;
   }
 
   private async listPages<T>(endpoint: string, state: "open" | "all", stop?: (entry: T) => boolean): Promise<T[]> {
@@ -178,6 +179,50 @@ class LiveGithubGateway implements GithubGateway {
       throw githubError(error);
     }
   }
+
+  createDraftPr(
+    manifest: FactoryManifest,
+    input: { branch: string; title: string; body: string }
+  ): Promise<{ prUrl: string | null; created: boolean }> {
+    const key = `${manifest.product.slug}:${input.branch}`;
+    const inFlight = this.creatingPr.get(key);
+    if (inFlight) return inFlight;
+    const task = this.openDraftPr(manifest, input).finally(() => this.creatingPr.delete(key));
+    this.creatingPr.set(key, task);
+    return task;
+  }
+
+  private async openDraftPr(
+    manifest: FactoryManifest,
+    input: { branch: string; title: string; body: string }
+  ): Promise<{ prUrl: string | null; created: boolean }> {
+    try {
+      const repo = this.repoPath(manifest);
+      const owner = manifest.product.repo.split("/")[0]!;
+      const headQuery = `${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${input.branch}`)}&per_page=10`;
+      const existing = await this.client.request<Array<{ html_url?: string }>>(headQuery);
+      if (existing[0]?.html_url) return { prUrl: existing[0].html_url, created: false };
+      try {
+        const created = await this.client.request<{ html_url?: string }>(`${repo}/pulls`, "POST", {
+          title: input.title,
+          head: input.branch,
+          base: manifest.product.defaultBranch,
+          body: input.body,
+          draft: true
+        });
+        return { prUrl: created.html_url ?? null, created: true };
+      } catch (error) {
+        if (error instanceof GithubStatusError && error.status === 422) {
+          const retried = await this.client.request<Array<{ html_url?: string }>>(headQuery);
+          if (retried[0]?.html_url) return { prUrl: retried[0].html_url, created: false };
+          throw new FactoryHttpError(422, "github_validation", "GitHub rejected the draft pull request payload.");
+        }
+        throw error;
+      }
+    } catch (error) {
+      throw githubError(error);
+    }
+  }
 }
 
 // Generic demo issues for the bundled examples (see examples/*.factory.config.json).
@@ -249,6 +294,10 @@ export class DemoGithubGateway implements GithubGateway {
 
   async commentOnIssue(_manifest: FactoryManifest, _issueNumber: number, _body: string): Promise<void> {
     // Demo mode records grouped reports locally on the card body.
+  }
+
+  async createDraftPr(): Promise<{ prUrl: string | null; created: boolean }> {
+    return { prUrl: null, created: false };
   }
 }
 

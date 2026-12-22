@@ -37,6 +37,7 @@ import {
   worktreePathFor
 } from "../orchestrator/worktree.js";
 import { sanitizeOutput } from "../redact.js";
+import { runCli, scrubEnv } from "../providers/cli.js";
 import { WorkerApiError, type WorkerAssignment, type WorkerClient, type WorkerEvent, type WorkerResult } from "./client.js";
 
 const DEFAULT_HEARTBEAT_MS = 25_000;
@@ -59,7 +60,9 @@ const GUARDRAIL_BLOCK_CODES = new Set([
   "plan_changed",
   "protected_path",
   "plan_approval_required",
-  "plan_too_large"
+  "plan_too_large",
+  "unexpected_branch_push",
+  "branch_push_required"
 ]);
 
 type ProgressStatus = Extract<RunStatus, "planning" | "building" | "verifying" | "reviewing">;
@@ -79,6 +82,7 @@ export interface WorkerRunOutcome {
   status: TerminalStatus | null;
   verdict?: "PASS" | "FAIL" | null;
   headSha?: string | null;
+  branchPushed?: boolean;
   error?: string | null;
 }
 
@@ -222,7 +226,7 @@ function manifestFromAssignment(assignment: WorkerAssignment, product: WorkerPro
   const base = buildDefaultManifest({
     slug: assignment.product.slug,
     name: product.name ?? assignment.product.slug,
-    repo: product.repo ?? assignment.product.slug,
+    repo: product.repo ?? assignment.product.repo ?? assignment.product.slug,
     checkout: product.checkout,
     defaultBranch: assignment.product.baseRef
   });
@@ -604,7 +608,49 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
   let stat = "";
   let verification = "";
   let verdict: "PASS" | "FAIL" | null = null;
+  let branchPushed = false;
   let cleanupWorktree = !assignment.phases.includes("building");
+
+  const formatPrPreview = (publishNote: string): string => {
+    const r = assignment.route;
+    const isDemo = r.builder.provider === "demo";
+    const title = clean(`${kindPrefix(card.kind)}: ${card.title}`).replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+    const verificationHeadline = verification.split("\n")[0]?.trim() || "(not run)";
+    const summary = (planText.match(/## Plain-English Summary\s*\n+([\s\S]*?)(?:\n\s*\n|$)/)?.[1] ?? card.title).trim();
+    const body = [
+      "## Summary",
+      clean(summary),
+      "",
+      "## Checks",
+      `- Verification: ${clean(verificationHeadline)}`,
+      `- Independent critic: **${verdict ?? "not run"}** by ${r.reviewer.provider}${r.reviewer.model ? ` (${r.reviewer.model})` : ""}`,
+      "",
+      "## Runtime",
+      `- Mode: ${isDemo ? "demo (simulated)" : "live"} · auth: ${isDemo ? "demo" : providers.getHealth(r.builder.provider).authMode}`,
+      `- Planner: ${r.planner.provider} · Builder: ${r.builder.provider} · Reviewer: ${r.reviewer.provider}`,
+      `- Branch: \`${assignment.branch}\` from \`${resolvedBaseSha || reportedBaseSha || "n/a"}\``,
+      "",
+      "## Changed files",
+      ...(changed.length ? changed.map((f) => `- ${f}`) : ["- (none)"]),
+      "",
+      "## Rollback",
+      `Close this draft PR and delete \`${assignment.branch}\`. The factory never merges or deploys; nothing reaches \`${manifest.product.defaultBranch}\` until a human merges.`,
+      "",
+      `<!-- factory:card=${card.id} factory:run=${assignment.runId} -->`
+    ].join("\n");
+    return [
+      "# PR preview",
+      "",
+      `**Title:** ${title}`,
+      `**Base:** \`${manifest.product.defaultBranch}\` ← **Head:** \`${assignment.branch}\` (draft)`,
+      `**Repo:** ${manifest.product.repo}`,
+      `**Publish:** ${clean(publishNote)}`,
+      "",
+      "---",
+      "",
+      body
+    ].join("\n");
+  };
 
   const callProvider = async (
     role: RouteRole,
@@ -851,11 +897,64 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
         );
       }
 
-      await reporter.flush();
-      reporter.checkActive();
       if (verdict !== "PASS") {
+        await reporter.uploadArtifact("pr_preview", formatPrPreview("Not published: the critic did not pass the change."));
+        await reporter.flush();
+        reporter.checkActive();
         return { kind: "done", status: "failed", error: "Independent reviewer returned VERDICT: FAIL. See verdict.md." };
       }
+
+      const wantsPush = assignment.publishPr === true && !assignment.dryRun && assignment.route.builder.provider !== "demo";
+      let publishNote: string;
+      if (wantsPush) {
+        reporter.checkActive();
+        if (!head || !await matchesCommit(worktree, assignment.branch, head)) {
+          throw new Halt("blocked", "The reviewed branch changed before publication.");
+        }
+        const pubEnv = scrubEnv(env ?? process.env, [
+          "SSH_AUTH_SOCK",
+          "GIT_SSH_COMMAND",
+          "GH_TOKEN",
+          "GITHUB_TOKEN",
+          "GH_HOST",
+          "GH_CONFIG_DIR",
+          "XDG_CONFIG_HOME"
+        ], {
+          GIT_TERMINAL_PROMPT: "0",
+          GH_PROMPT_DISABLED: "1"
+        });
+        reporter.log("factory", `Pushing ${assignment.branch} to origin…\n`);
+        const push = await runCli({
+          bin: "git",
+          args: ["push", "origin", `${head}:refs/heads/${assignment.branch}`],
+          cwd: worktree,
+          env: pubEnv,
+          signal: reporter.signal,
+          timeoutMs: 120_000
+        });
+        reporter.checkActive();
+        if (push.exitCode !== 0 || push.timedOut) {
+          const lastLine = (push.stderr || push.stdout).trim().split("\n").pop()?.trim();
+          const detail = clean(lastLine || (push.timedOut ? "timed out" : push.spawnError || `exit ${push.exitCode}`));
+          publishNote = `Push failed: ${detail}`;
+          await reporter.uploadArtifact("pr_preview", formatPrPreview(publishNote));
+          await reporter.flush();
+          reporter.checkActive();
+          return { kind: "done", status: "failed", error: publishNote };
+        }
+        branchPushed = true;
+        publishNote = `Branch pushed to origin: ${assignment.branch}`;
+      } else {
+        publishNote = !assignment.publishPr
+          ? "Not published: publishPr was not requested."
+          : assignment.dryRun
+            ? "Not published: dry run (pass dryRun: false with publishPr: true)."
+            : "Not published: demo runs never push.";
+      }
+
+      await reporter.uploadArtifact("pr_preview", formatPrPreview(publishNote));
+      await reporter.flush();
+      reporter.checkActive();
       return { kind: "done", status: "pr_ready", error: null };
     } catch (error) {
       if (reporter.leaseLost || error instanceof LeaseLostError) return { kind: "lease_lost" };
@@ -872,8 +971,13 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
     }
   };
 
-  const reportOnce = async (status: TerminalStatus, error: string | null): Promise<WorkerRunOutcome> => {
+  const reportOnce = async (
+    status: TerminalStatus,
+    error: string | null,
+    branchPushedOverride?: boolean
+  ): Promise<WorkerRunOutcome> => {
     const baseForResult = reportedBaseSha || resolvedBaseSha || "unknown";
+    const reportedBranchPushed = branchPushedOverride ?? branchPushed;
     const payload: WorkerResult = {
       resultId: randomUUID(),
       status,
@@ -882,7 +986,8 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       baseSha: baseForResult,
       error: error ? clean(error) : null,
       approvedPlanSha256: assignment.approvedPlan?.sha256 ?? null,
-      ...(changed.length > 0 ? { changed } : {})
+      ...(changed.length > 0 ? { changed } : {}),
+      branchPushed: reportedBranchPushed
     };
     const shutdownSignal = options.signal?.reason === "shutdown" || !options.signal?.aborted
       ? options.signal
@@ -916,6 +1021,7 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       status: recordedStatus,
       verdict,
       headSha: head,
+      branchPushed,
       error: payload.error
     };
   };
@@ -960,7 +1066,8 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
       }
       if (reportError instanceof WorkerApiError && GUARDRAIL_BLOCK_CODES.has(reportError.code)) {
         try {
-          return await reportOnce("blocked", reportError.message);
+          const overridePush = reportError.code === "unexpected_branch_push" ? false : undefined;
+          return await reportOnce("blocked", reportError.message, overridePush);
         } catch {
           cleanupWorktree = true;
           return { runId: assignment.runId, outcome: "stale_result", status: null, error: clean(reportError.message) };

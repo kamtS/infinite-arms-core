@@ -181,3 +181,10 @@ ALTER TABLE runs ADD COLUMN approved_plan_sha256 TEXT;
 ALTER TABLE runs ADD COLUMN plan_scope_digest TEXT;
 PRAGMA user_version = 10;
 `;
+
+// Version 11 persists publishPr intent and whether a remote worker pushed the assigned branch.
+export const workerPublishMigration = `
+ALTER TABLE runs ADD COLUMN publish_pr INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN branch_pushed INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 11;
+`;
