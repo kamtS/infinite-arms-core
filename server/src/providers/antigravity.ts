@@ -21,13 +21,27 @@ export const runAntigravity: ProviderAdapter = async (ctx, env) => {
   const { run } = outcome;
   // Only the terminal result can supply a verdict, even if earlier steps contain verdict text.
   let response: unknown;
-  try {
-    const last = JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "");
-    if (last?.event === "result" && last.result?.status === "SUCCESS") response = last.result.response;
-  } catch {
-    // Missing or truncated result. Preserve process errors below.
+  let why = "no result event in the output";
+  const lines = run.stdout.trim().split("\n").filter((line) => line.trim());
+  const last = parseEvent(lines.at(-1));
+  if (last?.event === "result") {
+    const status = String(last.result?.status ?? "missing").slice(0, 40);
+    if (last.result?.status === "SUCCESS") response = last.result.response;
+    const detail = [last.result?.error, last.result?.message].find((v) => typeof v === "string" && v.trim());
+    why = `result status ${status}${typeof detail === "string" ? `: ${detail.trim().slice(0, 500)}` : ""}`;
+  } else if (lines.length) {
+    why = `last event was ${last ? `"${String(last.event ?? "unknown").slice(0, 40)}"` : "not JSON"} after ${lines.length} line(s)`;
   }
   const valid = typeof response === "string" ? response.trim() : "";
-  const result = toResult(ctx, { ...run, stdout: "" }, valid || "Antigravity returned no successful final response.");
+  const result = toResult(ctx, { ...run, stdout: "" }, valid || `Antigravity returned no successful final response (${why}).`);
   return valid || !result.ok ? result : { ...result, ok: false, exitCode: 1 };
 };
+
+function parseEvent(line: string | undefined): { event?: unknown; result?: { status?: unknown; response?: unknown; error?: unknown; message?: unknown } } | undefined {
+  try {
+    const parsed = JSON.parse(line ?? "");
+    return parsed && typeof parsed === "object" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
