@@ -371,6 +371,74 @@ describe("SQLite store", () => {
     }
   });
 
+  it("upgrades v10 databases to v11 and persists publishPr, branchPushed, and card column transitions", () => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-v10-migrate-"));
+    const file = join(directory, "v10.sqlite");
+    try {
+      const first = createStore(file);
+      first.upsertProduct(manifest);
+      first.createCard({ ...makeInput(), column: "ready" });
+      first.createRun(run({ status: "planned" }));
+      first.close();
+
+      const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+      const db = new DatabaseSync(file);
+      db.exec(`ALTER TABLE runs DROP COLUMN publish_pr;
+        ALTER TABLE runs DROP COLUMN branch_pushed;
+        PRAGMA user_version = 10;`);
+      db.close();
+
+      const upgraded = createStore(file);
+      try {
+        expect(upgraded.getCard("one")?.title).toBe("One");
+        expect(upgraded.getRun("run-1")?.status).toBe("planned");
+        expect(upgraded.getRunLease("run-1")).toMatchObject({ publishPr: false });
+
+        const capabilities = {
+          protocol: 1, roles: ["planner", "builder", "reviewer"],
+          providers: [
+            { provider: "claude", ready: true },
+            { provider: "codex", ready: true },
+            { provider: "tfcode", ready: true }
+          ],
+          products: [{ slug: "work", checkoutPresent: true }],
+          capacity: { maxConcurrentRuns: 1 }
+        };
+        upgraded.createWorkerEnrolment("e-pub", "9999-01-01T00:00:00Z");
+        upgraded.enrolWorker("e-pub", {
+          id: "w-pub", name: "w-pub", capabilities, enrolledAt: timestamp, lastHeartbeatAt: null, revokedAt: null
+        }, "d".repeat(64));
+
+        upgraded.createRun(run({ id: "pub-1", mode: "build", dryRun: false, publishPr: true, baseSha: "base-1" }));
+        upgraded.markRunRemote("pub-1");
+        const lease = upgraded.claimRun("w-pub", 90)!;
+        expect(lease.publishPr).toBe(true);
+        expect(upgraded.getRunLease("pub-1")?.publishPr).toBe(true);
+
+        expect(upgraded.recordWorkerProgress("w-pub", "pub-1", lease.leaseId, 1, [], "building", 90)).toEqual({
+          outcome: "accepted", lastSeq: 1, movedToBuilding: true
+        });
+        expect(upgraded.getCard("one")?.column).toBe("building");
+
+        expect(upgraded.recordWorkerResult("w-pub", "pub-1", lease.leaseId, "res-pub", {
+          status: "pr_ready", verdict: "PASS", headSha: "head-1", baseSha: "base-1", error: null, branchPushed: true
+        })).toBe("accepted");
+        expect(upgraded.getRun("pub-1")).toMatchObject({ status: "pr_ready", publishPr: true, branchPushed: true });
+        expect(upgraded.getCard("one")?.column).toBe("in_review");
+        expect(upgraded.listActivity("work", "1970-01-01T00:00:00Z")).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ kind: "column_change", fromColumn: "ready", toColumn: "building" }),
+            expect.objectContaining({ kind: "column_change", fromColumn: "building", toColumn: "in_review" })
+          ])
+        );
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("upgrades v9 databases to v10 without losing existing runs or cards", () => {
     const directory = mkdtempSync(join(tmpdir(), "factory-v9-migrate-"));
     const file = join(directory, "v9.sqlite");

@@ -11,6 +11,7 @@ import { createGithub } from "../../server/src/github/gateway.js";
 import { createHttp } from "../../server/src/http/app.js";
 import { resolveBindPolicy } from "../../server/src/http/loopback.js";
 import { endAllRunStreams } from "../../server/src/http/runs.js";
+import { createOrchestrator } from "../../server/src/orchestrator/run.js";
 import { openRuntime } from "../../server/src/runtime.js";
 import { createProviders } from "../../server/src/providers/registry.js";
 import { createStore } from "../../server/src/store/db.js";
@@ -575,6 +576,116 @@ describe("Infinite Arms API", () => {
     } finally {
       runtime.store.close();
     }
+  });
+
+  it("enforces branchPushed rules on remote publishPr runs and creates Draft PRs idempotently", async () => {
+    const draftPrCalls: Array<{ branch: string; title: string; body: string }> = [];
+    let failFirstDraftPr = true;
+    const github = {
+      ...createGithub(store, { mode: "live" }),
+      createDraftPr: async (_manifest: typeof manifest, input: { branch: string; title: string; body: string }) => {
+        draftPrCalls.push(input);
+        if (failFirstDraftPr) {
+          failFirstDraftPr = false;
+          throw new Error("GitHub temporarily unavailable");
+        }
+        return { prUrl: `https://github.com/acme-org/work/pull/77`, created: draftPrCalls.length === 2 };
+      }
+    };
+    const localManifest = { ...manifest, rules: { ...manifest.rules, requirePlanApproval: false } };
+    store.upsertProduct(localManifest);
+    const orchestrator = createOrchestrator({
+      store,
+      github,
+      providers: createProviders({}),
+      runsDir: join(configsDir, "runs-publish"),
+      mode: "live"
+    });
+    const remoteClient = request(createHttp({
+      store, github, digest: createDigest(store, { env: {} }), providers: createProviders({}), orchestrator,
+      configsDir, serveUi: false, remote: { token: TOKEN }, workersEnabled: true
+    }));
+    const adminAuth = { Authorization: `Bearer ${TOKEN}` };
+
+    const enrolment = await remoteClient.post("/api/workers/enrolments").set(adminAuth).send({}).expect(201);
+    const worker = (await remoteClient.post("/api/worker/v1/enrol").send({
+      token: enrolment.body.token, name: "worker-pub", capabilities: fullWorkerCapabilities
+    }).expect(201)).body;
+    const workerAuth = { Authorization: `Bearer ${worker.token}` };
+
+    // 1. Dry-run refuses unexpected branchPushed: true.
+    const dryCard = (await remoteClient.post("/api/products/work/cards").set(adminAuth)
+      .set("Idempotency-Key", "dry-pub-card")
+      .send({ title: "Dry build", body: "Test dry run", kind: "feature", paths: ["src/a.ts"] }).expect(201)).body.card;
+    const dryRun = (await remoteClient.post(`/api/cards/${dryCard.id}/runs`).set(adminAuth)
+      .send({ mode: "build", remote: true, dryRun: true, publishPr: true, baseSha: "base-dry" }).expect(202)).body.run;
+    const dryClaim = (await remoteClient.post("/api/worker/v1/claim").set(workerAuth)
+      .send({ workerId: worker.workerId }).expect(200)).body;
+    expect(dryClaim).toMatchObject({ dryRun: true, publishPr: true, product: { slug: "work", repo: "test/work" } });
+    await remoteClient.post(`/api/worker/v1/runs/${dryRun.id}/artifacts/verdict`).set(workerAuth)
+      .send({ leaseId: dryClaim.leaseId, content: "VERDICT: PASS\n" }).expect(200);
+    await remoteClient.post(`/api/worker/v1/runs/${dryRun.id}/result`).set(workerAuth).send({
+      resultId: "dry-bad", leaseId: dryClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-dry", baseSha: "base-dry", changed: ["src/a.ts"], branchPushed: true
+    }).expect(409).expect(({ body }) => expect(body.code).toBe("unexpected_branch_push"));
+    await remoteClient.post(`/api/worker/v1/runs/${dryRun.id}/result`).set(workerAuth).send({
+      resultId: "dry-ok", leaseId: dryClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-dry", baseSha: "base-dry", changed: ["src/a.ts"], branchPushed: false
+    }).expect(200).expect(({ body }) => expect(body).toEqual({ protocol: 1, recorded: true, status: "pr_ready" }));
+    expect(draftPrCalls).toHaveLength(0);
+    expect(store.getCard(dryCard.id)?.column).toBe("in_review");
+
+    // 2. Live publishPr requires branchPushed: true, tolerates transient GitHub failure, and retries Draft PR idempotently.
+    const liveCard = (await remoteClient.post("/api/products/work/cards").set(adminAuth)
+      .set("Idempotency-Key", "live-pub-card")
+      .send({ title: "Live publish", body: "Ship it", kind: "bug", paths: ["src/b.ts"] }).expect(201)).body.card;
+    store.updateCard(liveCard.id, {
+      issue: { number: 88, url: "https://github.com/acme-org/work/issues/88", state: "open", labels: [], updatedAt: new Date().toISOString() }
+    });
+    const liveRun = (await remoteClient.post(`/api/cards/${liveCard.id}/runs`).set(adminAuth)
+      .send({ mode: "build", remote: true, dryRun: false, publishPr: true, baseSha: "base-live" }).expect(202)).body.run;
+    const liveClaim = (await remoteClient.post("/api/worker/v1/claim").set(workerAuth)
+      .send({ workerId: worker.workerId }).expect(200)).body;
+    expect(liveClaim).toMatchObject({ dryRun: false, publishPr: true, product: { slug: "work", repo: "test/work" } });
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/artifacts/verdict`).set(workerAuth)
+      .send({ leaseId: liveClaim.leaseId, content: "VERDICT: PASS\n" }).expect(200);
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/artifacts/pr_preview`).set(workerAuth)
+      .send({ leaseId: liveClaim.leaseId, content: "# PR preview\n\n---\n\n## Summary\nFix live bug.\n" }).expect(200);
+
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/result`).set(workerAuth).send({
+      resultId: "live-missing-push", leaseId: liveClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-live", baseSha: "base-live", changed: ["src/b.ts"], branchPushed: false
+    }).expect(409).expect(({ body }) => expect(body.code).toBe("branch_push_required"));
+
+    // First attempt accepts pr_ready even when GitHub PR creation transiently fails.
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/result`).set(workerAuth).send({
+      resultId: "live-ok", leaseId: liveClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-live", baseSha: "base-live", changed: ["src/b.ts"], branchPushed: true
+    }).expect(200).expect(({ body }) => expect(body).toEqual({ protocol: 1, recorded: true, status: "pr_ready" }));
+    expect(draftPrCalls).toHaveLength(1);
+    expect(draftPrCalls[0]?.body).toContain("Refs #88");
+    expect(store.getRun(liveRun.id)).toMatchObject({ status: "pr_ready", branchPushed: true, prUrl: null });
+    expect(store.getCard(liveCard.id)).toMatchObject({ column: "in_review", prUrl: null });
+
+    // Idempotent retry with the same resultId completes Draft PR creation and stores prUrl.
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/result`).set(workerAuth).send({
+      resultId: "live-ok", leaseId: liveClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-live", baseSha: "base-live", changed: ["src/b.ts"], branchPushed: true
+    }).expect(200).expect(({ body }) => expect(body).toEqual({
+      protocol: 1, recorded: false, status: "pr_ready", prUrl: "https://github.com/acme-org/work/pull/77"
+    }));
+    expect(draftPrCalls).toHaveLength(2);
+    expect(store.getRun(liveRun.id)?.prUrl).toBe("https://github.com/acme-org/work/pull/77");
+    expect(store.getCard(liveCard.id)?.prUrl).toBe("https://github.com/acme-org/work/pull/77");
+
+    // Once prUrl is recorded, another replay does not call GitHub again.
+    await remoteClient.post(`/api/worker/v1/runs/${liveRun.id}/result`).set(workerAuth).send({
+      resultId: "live-ok", leaseId: liveClaim.leaseId, status: "pr_ready", verdict: "PASS",
+      headSha: "head-live", baseSha: "base-live", changed: ["src/b.ts"], branchPushed: true
+    }).expect(200).expect(({ body }) => expect(body).toEqual({
+      protocol: 1, recorded: false, status: "pr_ready", prUrl: "https://github.com/acme-org/work/pull/77"
+    }));
+    expect(draftPrCalls).toHaveLength(2);
   });
 
   it("surfaces cancellation through the worker control endpoint until the lease ends", async () => {

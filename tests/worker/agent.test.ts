@@ -92,14 +92,21 @@ const VALID_PLAN = [
 
 let tmpRoot: string;
 let repoCheckout: string;
+let bareRemote: string;
 let baseSha: string;
 let store: ReturnType<typeof createStore>;
 let server: Server;
 let baseUrl: string;
+let draftPrCalls: Array<{ branch: string; title: string; body: string }>;
 
 beforeEach(async () => {
   tmpRoot = realpathSync(mkdtempSync(path.join(tmpdir(), "infinite-arms-worker-agent-")));
   ({ checkout: repoCheckout, baseSha } = makeTempRepo(tmpRoot));
+  bareRemote = path.join(tmpRoot, "origin.git");
+  gitSync(tmpRoot, ["init", "--bare", "-b", "main", bareRemote]);
+  gitSync(repoCheckout, ["remote", "add", "origin", bareRemote]);
+  gitSync(repoCheckout, ["push", "-u", "origin", "main"]);
+  draftPrCalls = [];
   const configsDir = path.join(tmpRoot, "configs");
   const runsDir = path.join(tmpRoot, "runs");
   mkdirSync(configsDir, { recursive: true });
@@ -135,7 +142,14 @@ beforeEach(async () => {
       throw new Error("Coordinator must never invoke local providers for remote runs.");
     }
   };
-  const github = createGithub(store, { mode: "live" });
+  const liveGithub = createGithub(store, { mode: "live" });
+  const github = {
+    ...liveGithub,
+    createDraftPr: async (_manifest: typeof manifest, input: { branch: string; title: string; body: string }) => {
+      draftPrCalls.push(input);
+      return { prUrl: `https://github.com/acme-org/work/pull/${100 + draftPrCalls.length}`, created: true };
+    }
+  };
   const orchestrator = createOrchestrator({
     store,
     github,
@@ -775,5 +789,162 @@ describe("worker agent", () => {
     } finally {
       await loop.stop();
     }
+  });
+
+  it("pushes only the assigned branch when publishPr is enabled with dryRun: false and uploads pr_preview", async () => {
+    const providers = makeProviders(async (ctx) => {
+      if (ctx.role === "planner") {
+        return { ok: true, output: VALID_PLAN, exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      }
+      if (ctx.role === "builder") {
+        writeFileSync(path.join(ctx.cwd, "src", "app.ts"), "export const value = 2;\n");
+        return { ok: true, output: "Updated value to 2.", exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      }
+      return { ok: true, output: "Looks good.\nVERDICT: PASS\n", exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+    });
+
+    const { agent } = await enrolAgent("worker-push", providers);
+
+    // Dry run with publishPr: true must never push, still uploads pr_preview, and moves card to in_review.
+    const dryCard = await createCard("Dry run preview");
+    const dryPlan = (await request(baseUrl)
+      .post(`/api/cards/${dryCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "plan", remote: true, baseSha })
+      .expect(202)).body.run;
+    await agent.claimAndRunOne();
+    await request(baseUrl)
+      .patch(`/api/cards/${dryCard.id}`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ planApproval: "approved", planRunId: dryPlan.id })
+      .expect(200);
+    const dryBuild = (await request(baseUrl)
+      .post(`/api/cards/${dryCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "build", remote: true, dryRun: true, publishPr: true, baseSha })
+      .expect(202)).body.run;
+    const dryOutcome = await agent.claimAndRunOne();
+    expect(dryOutcome).toMatchObject({ runId: dryBuild.id, outcome: "completed", status: "pr_ready", verdict: "PASS", branchPushed: false });
+    expect(gitSync(bareRemote, ["branch", "--list", dryBuild.branch])).toBe("");
+    expect(draftPrCalls).toHaveLength(0);
+    const dryPreview = await request(baseUrl)
+      .get(`/api/runs/${dryBuild.id}/artifacts/pr_preview`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .expect(200);
+    expect(dryPreview.text).toContain("Not published: dry run");
+
+    // Live publishPr: true + dryRun: false pushes the reviewed headSha and coordinator opens one Draft PR.
+    const liveCard = await createCard("Publish branch live");
+    const livePlan = (await request(baseUrl)
+      .post(`/api/cards/${liveCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "plan", remote: true, baseSha })
+      .expect(202)).body.run;
+    await agent.claimAndRunOne();
+    await request(baseUrl)
+      .patch(`/api/cards/${liveCard.id}`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ planApproval: "approved", planRunId: livePlan.id })
+      .expect(200);
+    const liveBuild = (await request(baseUrl)
+      .post(`/api/cards/${liveCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "build", remote: true, dryRun: false, publishPr: true, baseSha })
+      .expect(202)).body.run;
+    const liveOutcome = await agent.claimAndRunOne();
+    expect(liveOutcome).toMatchObject({
+      runId: liveBuild.id, outcome: "completed", status: "pr_ready", verdict: "PASS", branchPushed: true
+    });
+    expect(gitSync(bareRemote, ["rev-parse", `refs/heads/${liveBuild.branch}`])).toBe(liveOutcome?.headSha);
+    expect(draftPrCalls).toHaveLength(1);
+    expect(draftPrCalls[0]?.branch).toBe(liveBuild.branch);
+    expect(store.getRun(liveBuild.id)).toMatchObject({
+      status: "pr_ready",
+      branchPushed: true,
+      prUrl: "https://github.com/acme-org/work/pull/101"
+    });
+    expect(store.getCard(liveCard.id)).toMatchObject({
+      column: "in_review",
+      prUrl: "https://github.com/acme-org/work/pull/101"
+    });
+    const livePreview = await request(baseUrl)
+      .get(`/api/runs/${liveBuild.id}/artifacts/pr_preview`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .expect(200);
+    expect(livePreview.text).toContain(`Branch pushed to origin: ${liveBuild.branch}`);
+  });
+
+  it("fails the run and never opens a PR when git push fails or the critic rejects", async () => {
+    let failVerdict = true;
+    const providers = makeProviders(async (ctx) => {
+      if (ctx.role === "planner") {
+        return { ok: true, output: VALID_PLAN, exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      }
+      if (ctx.role === "builder") {
+        writeFileSync(path.join(ctx.cwd, "src", "app.ts"), "export const value = 2;\n");
+        return { ok: true, output: "Updated value to 2.", exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription" };
+      }
+      return {
+        ok: true,
+        output: failVerdict ? "Needs changes.\nVERDICT: FAIL\n" : "Clean.\nVERDICT: PASS\n",
+        exitCode: 0, provider: ctx.provider, model: ctx.model, authMode: "subscription"
+      };
+    });
+
+    const { agent } = await enrolAgent("worker-push-fail", providers);
+
+    // 1. Critic FAIL never pushes even with publishPr: true, dryRun: false.
+    const failCard = await createCard("Critic fail no push");
+    const failPlan = (await request(baseUrl)
+      .post(`/api/cards/${failCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "plan", remote: true, baseSha })
+      .expect(202)).body.run;
+    await agent.claimAndRunOne();
+    await request(baseUrl)
+      .patch(`/api/cards/${failCard.id}`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ planApproval: "approved", planRunId: failPlan.id })
+      .expect(200);
+    const failBuild = (await request(baseUrl)
+      .post(`/api/cards/${failCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "build", remote: true, dryRun: false, publishPr: true, baseSha })
+      .expect(202)).body.run;
+    const failOutcome = await agent.claimAndRunOne();
+    expect(failOutcome).toMatchObject({ runId: failBuild.id, outcome: "completed", status: "failed", verdict: "FAIL", branchPushed: false });
+    expect(gitSync(bareRemote, ["branch", "--list", failBuild.branch])).toBe("");
+    expect(draftPrCalls).toHaveLength(0);
+
+    // 2. Broken git remote causes push failure and fails the run cleanly without reporting pr_ready.
+    failVerdict = false;
+    gitSync(repoCheckout, ["remote", "set-url", "origin", path.join(tmpRoot, "missing-origin.git")]);
+    const pushErrCard = await createCard("Broken remote push");
+    const pushErrPlan = (await request(baseUrl)
+      .post(`/api/cards/${pushErrCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "plan", remote: true, baseSha })
+      .expect(202)).body.run;
+    await agent.claimAndRunOne();
+    await request(baseUrl)
+      .patch(`/api/cards/${pushErrCard.id}`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ planApproval: "approved", planRunId: pushErrPlan.id })
+      .expect(200);
+    const pushErrBuild = (await request(baseUrl)
+      .post(`/api/cards/${pushErrCard.id}/runs`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .send({ mode: "build", remote: true, dryRun: false, publishPr: true, baseSha })
+      .expect(202)).body.run;
+    const pushErrOutcome = await agent.claimAndRunOne();
+    expect(pushErrOutcome).toMatchObject({ runId: pushErrBuild.id, outcome: "completed", status: "failed", branchPushed: false });
+    expect(pushErrOutcome?.error).toContain("Push failed:");
+    expect(store.getRun(pushErrBuild.id)).toMatchObject({ status: "failed", prUrl: null });
+    expect(draftPrCalls).toHaveLength(0);
+    const errPreview = await request(baseUrl)
+      .get(`/api/runs/${pushErrBuild.id}/artifacts/pr_preview`)
+      .set("Authorization", `Bearer ${ADMIN_TOKEN}`)
+      .expect(200);
+    expect(errPreview.text).toContain("Push failed:");
   });
 });

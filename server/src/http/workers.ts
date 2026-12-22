@@ -4,10 +4,11 @@ import { isActiveRunStatus, type ArtifactName, type RunStatus } from "@infinite-
 import { planDigest, planScopeDigest } from "../orchestrator/artifacts.js";
 import { planBlocksWork, planScopeBlockReason } from "../orchestrator/plan-scope.js";
 import { evaluatePaths } from "../orchestrator/protect.js";
+import { kindPrefix } from "../orchestrator/state.js";
 import { parseVerdict } from "../orchestrator/verdict.js";
 import { redactTokens } from "../store/redact.js";
-import type { FactoryStore, Orchestrator, WorkerRecord } from "../contracts.js";
-import { FactoryHttpError } from "./errors.js";
+import type { FactoryStore, GithubGateway, Orchestrator, WorkerRecord } from "../contracts.js";
+import { asyncRoute, FactoryHttpError } from "./errors.js";
 import { createSlidingWindowLimiter, type SlidingWindowLimiter } from "./rate-limit.js";
 import { bodyFields, invalidBody, oneOf, shaText, strings, text } from "./validation.js";
 
@@ -21,8 +22,18 @@ const DEFAULT_ENROL_LIMIT = 10;
 const DEFAULT_CLAIM_LIMIT = 120;
 const DEFAULT_AUTH_FAIL_LIMIT = 20;
 const DEFAULT_RATE_WINDOW_MS = 60_000;
+const MAX_PR_BODY_CHARS = 65_000;
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const token = () => randomBytes(32).toString("base64url");
+
+function truncatePrBody(body: string, maxChars = MAX_PR_BODY_CHARS): string {
+  if (body.length <= maxChars) return body;
+  const marker = "\n…[truncated]\n";
+  const tailMatch = /\n<!-- factory:card=[^\n]+ -->$/.exec(body);
+  const tail = tailMatch ? tailMatch[0] : "";
+  const headBudget = Math.max(0, maxChars - marker.length - tail.length);
+  return `${body.slice(0, headBudget)}${marker}${tail}`;
+}
 
 export interface WorkerRateLimitOptions {
   enrolMax?: number;
@@ -81,10 +92,25 @@ function requireWorker(store: FactoryStore, authFailLimiter: SlidingWindowLimite
 export function workerRoutes(
   store: FactoryStore,
   orchestrator?: Orchestrator,
-  rateLimits: WorkerRateLimitOptions = {}
+  rateLimits: WorkerRateLimitOptions = {},
+  github?: GithubGateway
 ) {
+  const canPublishPr = Boolean(github && github.mode !== "demo" && typeof github.createDraftPr === "function");
   const worker = express.Router();
   const admin = express.Router();
+  const syncLabelsQuietly = async (productSlug: string, cardId: string, runId: string, expectedColumn: string) => {
+    if (!github) return;
+    const product = store.getProduct(productSlug);
+    const card = store.getCard(cardId);
+    if (!product || !card || card.column !== expectedColumn) return;
+    try {
+      const labelSync = await github.syncCardLabels(product.manifest, card);
+      if (store.getCard(cardId)?.column === expectedColumn) store.updateCard(cardId, { labelSync });
+    } catch (err) {
+      const detail = redactTokens(err instanceof Error ? err.message : String(err)).slice(0, 300);
+      store.appendRunEvent(runId, "log", { role: "factory", stream: "stderr", text: `Label sync skipped: ${detail}\n` });
+    }
+  };
   const enrolLimiter = createSlidingWindowLimiter(
     rateLimits.enrolMax ?? DEFAULT_ENROL_LIMIT,
     rateLimits.enrolWindowMs ?? DEFAULT_RATE_WINDOW_MS
@@ -209,10 +235,12 @@ export function workerRoutes(
               ? ["building", "verifying", "reviewing"]
               : ["planning", "building", "verifying", "reviewing"];
       const boardVerify = store.getBoard(card.productSlug, card.boardId)?.verify ?? [];
+      const publishPr = canPublishPr && Boolean(lease.publishPr) && phases.includes("building") &&
+        run.route.builder.provider !== "demo";
       res.json({
         protocol: PROTOCOL, runId: run.id, leaseId: lease.leaseId, leaseExpiresAt: lease.leaseExpiresAt,
-        mode: run.mode, dryRun: run.dryRun, branch: run.branch, phases,
-        product: { slug: run.productSlug, baseRef: manifest.product.defaultBranch, baseSha: run.baseSha },
+        mode: run.mode, dryRun: run.dryRun, publishPr, branch: run.branch, phases,
+        product: { slug: run.productSlug, repo: manifest.product.repo, baseRef: manifest.product.defaultBranch, baseSha: run.baseSha },
         card: { id: card.id, boardId: card.boardId, kind: card.kind, title: card.title, body: card.body, paths: card.paths },
         approvedPlan,
         route: run.route,
@@ -260,7 +288,7 @@ export function workerRoutes(
     });
   });
 
-  worker.post("/runs/:id/progress", (req, res) => {
+  worker.post("/runs/:id/progress", asyncRoute<{ id: string }>(async (req, res) => {
     const body = bodyFields(req.body, ["leaseId", "seq", "events", "status"]);
     const caller = res.locals.worker as WorkerRecord;
     if (!Number.isInteger(body.seq) || (body.seq as number) < 1) invalidBody("seq must be a positive integer.");
@@ -278,12 +306,16 @@ export function workerRoutes(
       res.status(409).json({ error: { code: "seq_gap", message: "Resend from the next sequence.", lastSeq: outcome.lastSeq } });
       return;
     }
+    if (outcome.movedToBuilding) {
+      const updatedRun = store.getRun(req.params.id);
+      if (updatedRun) await syncLabelsQuietly(updatedRun.productSlug, updatedRun.cardId, updatedRun.id, "building");
+    }
     res.json({ protocol: PROTOCOL, lastSeq: outcome.lastSeq, cancel: store.listCancelRequests(caller.id).includes(req.params.id) });
-  });
+  }));
 
-  worker.post("/runs/:id/result", (req, res) => {
+  worker.post("/runs/:id/result", asyncRoute<{ id: string }>(async (req, res) => {
     const body = bodyFields(req.body, [
-      "resultId", "leaseId", "status", "verdict", "headSha", "baseSha", "error", "approvedPlanSha256", "changed"
+      "resultId", "leaseId", "status", "verdict", "headSha", "baseSha", "error", "approvedPlanSha256", "changed", "branchPushed"
     ]);
     const caller = res.locals.worker as WorkerRecord;
     const status = oneOf(body.status, RESULT_STATUSES, "status");
@@ -294,6 +326,10 @@ export function workerRoutes(
     const approvedPlanSha256 = body.approvedPlanSha256 === null || body.approvedPlanSha256 === undefined
       ? null : text(body.approvedPlanSha256, "approved plan SHA-256");
     const changed = body.changed === undefined ? undefined : strings(body.changed, "changed files");
+    if (body.branchPushed !== undefined && typeof body.branchPushed !== "boolean") {
+      invalidBody("branchPushed must be a boolean.");
+    }
+    const branchPushed = body.branchPushed === true;
     const leaseId = text(body.leaseId, "lease ID");
     const resultId = text(body.resultId, "result ID");
 
@@ -305,18 +341,30 @@ export function workerRoutes(
         existing && isActiveRunStatus(existing.status) && lease?.workerId === caller.id && lease.leaseId === leaseId
       );
       const cancelRequested = activeForCaller && store.listCancelRequests(caller.id).includes(req.params.id);
+      const product = existing ? store.getProduct(existing.productSlug) : null;
+      const card = existing ? store.getCard(existing.cardId) : null;
+      const pushDelegated = Boolean(
+        existing && canPublishPr && lease?.publishPr && !existing.dryRun && existing.mode !== "plan" &&
+        existing.route.builder.provider !== "demo" &&
+        (!product?.manifest.rules.requirePlanApproval || Boolean(lease.approvedPlan))
+      );
+      const priorCardColumn = card?.column ?? null;
       let computedPlanDigest: string | null = null;
       let recordedStatus: RunStatus = status;
       let recordedError: string | null = error;
       if (existing && activeForCaller && !cancelRequested) {
-        const product = store.getProduct(existing.productSlug);
-        const card = store.getCard(existing.cardId);
+        if (branchPushed && (!pushDelegated || status === "planned")) {
+          throw new FactoryHttpError(409, "unexpected_branch_push", "Branch push was not authorized for this run.");
+        }
         if ((status === "planned" || status === "pr_ready") && lease?.planScopeDigest && card && product) {
           if (planScopeDigest(card, product.manifest) !== lease.planScopeDigest) {
             throw new FactoryHttpError(409, "scope_changed", "Card scope changed during the run. Generate a fresh Plan Card.");
           }
         }
         if (status === "pr_ready") {
+          if (pushDelegated && !branchPushed) {
+            throw new FactoryHttpError(409, "branch_push_required", "A publishPr run requires branchPushed: true before reporting pr_ready.");
+          }
           if (verdict !== "PASS") {
             throw new FactoryHttpError(409, "review_required", "A pr_ready result requires VERDICT: PASS.");
           }
@@ -382,13 +430,94 @@ export function workerRoutes(
         status: recordedStatus, verdict, headSha, baseSha,
         error: recordedError,
         planDigest: computedPlanDigest,
-        approvedPlanSha256
+        approvedPlanSha256,
+        branchPushed
       });
-      return { outcome, status: store.getRun(req.params.id)?.status ?? recordedStatus };
+      const updated = store.getRun(req.params.id);
+      const movedToInReview = outcome === "accepted" && updated?.status === "pr_ready" &&
+        priorCardColumn !== null && priorCardColumn !== "in_review" && priorCardColumn !== "done";
+      const shouldPublishPr = Boolean(
+        updated && updated.status === "pr_ready" && updated.branchPushed && pushDelegated && !updated.prUrl &&
+        (outcome === "accepted" || outcome === "duplicate")
+      );
+      return {
+        outcome,
+        status: updated?.status ?? recordedStatus,
+        prUrl: updated?.prUrl ?? null,
+        run: updated,
+        movedToInReview,
+        shouldPublishPr
+      };
     });
     if (result.outcome === "stale_result") throw new FactoryHttpError(409, "stale_result", "This result was not accepted and changed nothing.");
-    res.json({ protocol: PROTOCOL, recorded: result.outcome === "accepted", status: result.status });
-  });
+
+    let prUrl = result.prUrl;
+    if (result.shouldPublishPr && result.run && github?.createDraftPr) {
+      const product = store.getProduct(result.run.productSlug);
+      const card = store.getCard(result.run.cardId);
+      if (product && card) {
+        const preview = orchestrator?.readArtifact(result.run.id, "pr_preview") ?? null;
+        const previewSplit = preview?.indexOf("\n---\n") ?? -1;
+        const extractedBody = previewSplit >= 0 ? preview!.slice(previewSplit + "\n---\n".length).trim() : "";
+        const rawBody = extractedBody || [
+          "## Summary",
+          card.title,
+          "",
+          `<!-- factory:card=${card.id} factory:run=${result.run.id} -->`
+        ].join("\n");
+        const refsPattern = card.issue ? new RegExp(`^Refs #${card.issue.number}(?!\\d)`) : null;
+        const bodyText = card.issue && refsPattern && !refsPattern.test(rawBody)
+          ? `Refs #${card.issue.number}\n\n${rawBody}`
+          : rawBody;
+        const title = redactTokens(`${kindPrefix(card.kind)}: ${card.title}`)
+          .replace(/[\r\n]+/g, " ")
+          .trim()
+          .slice(0, 120);
+        try {
+          const opened = await github.createDraftPr(product.manifest, {
+            branch: result.run.branch,
+            title,
+            body: truncatePrBody(redactTokens(bodyText))
+          });
+          if (opened.prUrl) {
+            prUrl = opened.prUrl;
+            const recordedPr = store.transaction(() => {
+              const currentRun = store.getRun(result.run!.id);
+              if (!currentRun || currentRun.prUrl) return false;
+              store.updateRun(result.run!.id, { prUrl });
+              const currentCard = store.getCard(card.id);
+              const latestRunId = store.listRunsForCard(card.id, 1)[0]?.id;
+              if (currentCard && latestRunId === result.run!.id) store.updateCard(card.id, { prUrl });
+              return true;
+            });
+            if (recordedPr) {
+              store.appendRunEvent(result.run.id, "log", {
+                role: "factory",
+                stream: "stdout",
+                text: `Draft PR ready: ${prUrl}\n`
+              });
+            }
+          }
+        } catch (err) {
+          const detail = redactTokens(err instanceof Error ? err.message : String(err)).slice(0, 300);
+          store.appendRunEvent(result.run.id, "log", {
+            role: "factory",
+            stream: "stderr",
+            text: `Draft PR creation skipped: ${detail}\n`
+          });
+        }
+      }
+    }
+    if (result.movedToInReview && result.run) {
+      await syncLabelsQuietly(result.run.productSlug, result.run.cardId, result.run.id, "in_review");
+    }
+    res.json({
+      protocol: PROTOCOL,
+      recorded: result.outcome === "accepted",
+      status: result.status,
+      ...(prUrl ? { prUrl } : {})
+    });
+  }));
 
   admin.post("/enrolments", (req, res) => {
     bodyFields(req.body, []);

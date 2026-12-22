@@ -77,6 +77,7 @@ export interface RunLease {
   leaseExpiresAt: string;
   approvedPlan: { runId: string; sha256: string } | null;
   planScopeDigest: string | null;
+  publishPr: boolean;
 }
 
 export interface FactoryStore {
@@ -198,6 +199,7 @@ export interface FactoryStore {
     leaseExpiresAt: string | null;
     approvedPlan: { runId: string; sha256: string } | null;
     planScopeDigest: string | null;
+    publishPr: boolean;
   } | null;
   /** Cancels an unclaimed remote run at once, or flags a leased one for its worker to stop within the grace period. */
   requestRunCancel(runId: string): "cancelled" | "requested" | "not_remote" | "not_active";
@@ -206,7 +208,7 @@ export interface FactoryStore {
   recordWorkerProgress(
     workerId: string, runId: string, leaseId: string, seq: number,
     events: Array<Record<string, unknown>>, status: RunStatus | null, leaseSeconds: number
-  ): { outcome: "accepted" | "duplicate" | "seq_gap" | "lease_lost"; lastSeq: number };
+  ): { outcome: "accepted" | "duplicate" | "seq_gap" | "lease_lost"; lastSeq: number; movedToBuilding?: boolean };
   recordWorkerResult(
     workerId: string, runId: string, leaseId: string, resultId: string,
     result: {
@@ -217,6 +219,7 @@ export interface FactoryStore {
       error: string | null;
       planDigest?: string | null;
       approvedPlanSha256?: string | null;
+      branchPushed?: boolean;
     }
   ): "accepted" | "duplicate" | "stale_result";
 }
@@ -245,6 +248,11 @@ export interface GithubGateway {
   syncCardLabels(manifest: FactoryManifest, card: Card): Promise<LabelSyncState>;
   countOpenFactoryPrs(manifest: FactoryManifest): Promise<number>;
   commentOnIssue?(manifest: FactoryManifest, issueNumber: number, body: string): Promise<void>;
+  /** Idempotently open (or return an existing open) Draft PR for a pushed branch. */
+  createDraftPr?(
+    manifest: FactoryManifest,
+    input: { branch: string; title: string; body: string }
+  ): Promise<{ prUrl: string | null; created: boolean }>;
 }
 
 export interface ProviderRunContext {

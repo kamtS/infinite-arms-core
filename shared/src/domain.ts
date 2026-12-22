@@ -193,6 +193,8 @@ export interface Run {
   productSlug: string;
   mode: RunMode;
   dryRun: boolean;
+  publishPr?: boolean;
+  branchPushed?: boolean;
   status: RunStatus;
   route: RouteConfig;
   branch: string;
