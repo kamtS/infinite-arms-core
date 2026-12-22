@@ -6,6 +6,7 @@ Terms: the **current host** is the Mac that runs the board today. The **coordina
 
 ## Pilot gate (must all be true before cutover)
 
+- On the intended worker, confirm each configured CLI can execute a read-only prompt in the same environment the worker process will use. A successful `--version` probe only confirms the binary exists; for example, Codex may pass that probe but fail `codex exec` while initializing its in-process app-server client. Treat that as a host execution blocker and run the pilot from an authorised worker session with its normal sandbox intact.
 - `npm run check` passes on the release commit, including the worker test matrix in the contract (competing claims, offline worker, coordinator restart, plan, approval, build, review cycle, both workers offline).
 - One real remote run has completed on a worker against a coordinator started with `INFINITE_ARMS_WORKERS_ENABLED=1`, with the board still on the current host. Record the run ID, verification result and critic verdict.
 - Logs from that run were read and contain no tokens, credentials or private paths.
