@@ -25,7 +25,7 @@ import {
 import { Banner, Dialog } from "./dialog";
 import { summarizeCardBody } from "./summary";
 import { Terminal } from "./terminal";
-import { runControls, useCardRun } from "./card-run";
+import { defaultUseRemote, runControls, useCardRun } from "./card-run";
 import { RunArtifactsPanel } from "./run-artifacts";
 import { ROLES, RouteFields, normalizeRoute } from "./route-fields";
 
@@ -34,6 +34,7 @@ export function CardDrawer({
   clientView,
   demo,
   checkoutExists,
+  workersEnabled = false,
   requirePlanApproval,
   maxPlanSize,
   providers,
@@ -44,6 +45,7 @@ export function CardDrawer({
   clientView: boolean;
   demo: boolean;
   checkoutExists: boolean;
+  workersEnabled?: boolean;
   requirePlanApproval: boolean;
   maxPlanSize?: MaxPlanSize;
   providers: ProviderHealth[];
@@ -54,11 +56,15 @@ export function CardDrawer({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dryRun, setDryRun] = useState(true);
+  const [remoteOverride, setRemoteOverride] = useState<boolean | null>(null);
   const { active, latest, artifacts, loading, refresh, error: loadError } = useCardRun(card.id, onCard);
   const remoteSummary = latest ? remoteRunSummary(latest) : null;
   const disabled = busy || loading || Boolean(loadError);
+  const useRemote = workersEnabled && !demo
+    ? (remoteOverride ?? defaultUseRemote({ workersEnabled, demo, checkoutExists }))
+    : false;
   const { runBlock, planBlock } = runControls(card, {
-    active: Boolean(active), demo, checkoutExists, requirePlanApproval
+    active: Boolean(active), demo, checkoutExists, requirePlanApproval, remote: useRemote
   });
 
   useEffect(() => { setTitle(card.title); }, [card.title]);
@@ -198,7 +204,16 @@ export function CardDrawer({
             <div className="actions-row">
               <button
                 type="button"
-                onClick={() => void run(() => api.startRun(card.id, { mode: "plan", dryRun: true, publishPr: false }))}
+                onClick={() =>
+                  void run(() =>
+                    api.startRun(card.id, {
+                      mode: "plan",
+                      dryRun: true,
+                      publishPr: false,
+                      ...(useRemote ? { remote: true } : {})
+                    })
+                  )
+                }
                 disabled={disabled || Boolean(planBlock)}
               >
                 Generate plan
@@ -211,7 +226,8 @@ export function CardDrawer({
                     api.startRun(card.id, {
                       mode: card.planApproval === "approved" ? "build" : "full",
                       dryRun: demo || dryRun,
-                      publishPr: !demo && !dryRun
+                      publishPr: !demo && !dryRun,
+                      ...(useRemote ? { remote: true } : {})
                     })
                   )
                 }
@@ -234,6 +250,17 @@ export function CardDrawer({
               />
               Dry run (PR preview only)
             </label>
+            {workersEnabled && !demo ? (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  disabled={disabled || Boolean(active)}
+                  checked={useRemote}
+                  onChange={(event) => setRemoteOverride(event.target.checked)}
+                />
+                Run on remote worker
+              </label>
+            ) : null}
             {runBlock ? <p className="hint">{runBlock}</p> : null}
             {latest ? (
               <p className="hint">

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildDefaultManifest, type BoardDef, type Card, type Run } from "@infinite-arms/shared";
 import { boardView, updateWorkspace } from "../../web/src/workspace";
-import { latestRun, runControls } from "../../web/src/card-run";
+import { defaultUseRemote, latestRun, runControls } from "../../web/src/card-run";
 import { artifactSource } from "../../web/src/run-artifacts";
 import { normalizeRoute } from "../../web/src/route-fields";
 import { showFail } from "../../web/src/copy";
@@ -59,6 +59,20 @@ describe("card runs", () => {
     expect(runControls(card({ planApproval: "approved" }), demo).runBlock).toBeNull();
     expect(runControls(card(), { ...demo, demo: false }).planBlock).toContain("missing");
     expect(runControls(card(), { ...demo, active: true }).planBlock).toContain("already");
+  });
+
+  it("allows remote runs without a local checkout and defaults remote only on checkout-free coordinators", () => {
+    const remote = { demo: false, checkoutExists: false, requirePlanApproval: true, active: false, remote: true };
+    expect(runControls(card(), remote).planBlock).toBeNull();
+    expect(runControls(card({ planApproval: "pending" }), remote).runBlock).toContain("approve");
+    expect(runControls(card({ planApproval: "approved" }), remote).runBlock).toBeNull();
+    expect(runControls(card(), { ...remote, active: true }).planBlock).toContain("already");
+    expect(runControls(card(), { ...remote, remote: false }).planBlock).toContain("missing");
+
+    expect(defaultUseRemote({ workersEnabled: false, demo: false, checkoutExists: false })).toBe(false);
+    expect(defaultUseRemote({ workersEnabled: true, demo: true, checkoutExists: false })).toBe(false);
+    expect(defaultUseRemote({ workersEnabled: true, demo: false, checkoutExists: true })).toBe(false);
+    expect(defaultUseRemote({ workersEnabled: true, demo: false, checkoutExists: false })).toBe(true);
   });
 
   it("selects the active run before newer terminal rows and ignores past verdicts", () => {

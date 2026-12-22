@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isActiveRun, phaseLabel, remoteRunSummary, roleLabel } from "../../web/src/copy";
+import { isActiveRun, phaseLabel, remoteRunSummary, roleLabel, workerDetailSummary, workerStatusLabel } from "../../web/src/copy";
 
 describe("isActiveRun", () => {
   it("treats in-flight phases as active", () => {
@@ -71,5 +71,46 @@ describe("isActiveRun", () => {
       remote: true,
       worker: { workerId: null, workerName: null, leaseState: "finished", leaseExpiresAt: null, lastHeartbeatAgeSeconds: null, waitReason: null }
     })).toBe("Remote run");
+  });
+
+  it("formats remote worker status labels and capacity summaries for the runtimes drawer", () => {
+    expect(workerStatusLabel("online")).toBe("Online");
+    expect(workerStatusLabel("stale")).toBe("Stale");
+    expect(workerStatusLabel("revoked")).toBe("Revoked");
+
+    expect(workerDetailSummary({
+      status: "online",
+      capacity: { maxConcurrentRuns: 2, activeRuns: 0 },
+      lastHeartbeatAgeSeconds: 15,
+      activeRuns: []
+    })).toBe("0/2 active · last heartbeat 15s ago");
+
+    expect(workerDetailSummary({
+      status: "online",
+      capacity: { maxConcurrentRuns: 2, activeRuns: 1 },
+      lastHeartbeatAgeSeconds: 90,
+      activeRuns: [{ id: "run_1", cardId: "c1", productSlug: "acme", status: "building", leaseExpiresAt: null }]
+    })).toBe("1/2 active · acme (building) · last heartbeat 1m ago");
+
+    expect(workerDetailSummary({
+      status: "stale",
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 },
+      lastHeartbeatAgeSeconds: null,
+      activeRuns: []
+    })).toBe("0/1 active · no heartbeat yet");
+
+    expect(workerDetailSummary({
+      status: "revoked",
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 },
+      lastHeartbeatAgeSeconds: 3600,
+      activeRuns: []
+    })).toBe("Last heartbeat 1h ago");
+
+    expect(workerDetailSummary({
+      status: "revoked",
+      capacity: { maxConcurrentRuns: 1, activeRuns: 0 },
+      lastHeartbeatAgeSeconds: null,
+      activeRuns: []
+    })).toBe("No heartbeat recorded");
   });
 });

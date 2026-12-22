@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Sun, Moon, Eye, EyeOff, Plus, Mail, Cpu, LifeBuoy } from "lucide-react";
-import type { CardKind, ProviderHealth } from "@infinite-arms/shared";
+import type { CardKind, ProviderHealth, WorkerSummary } from "@infinite-arms/shared";
 import { useWorkspace } from "./workspace";
 import { api, errorMessage } from "./api";
 import { BoardModal } from "./board-modal";
@@ -50,6 +50,9 @@ export function App() {
   const [theme, setTheme] = useState<ThemeName>(() => readTheme());
   const [clientView, setClientView] = useState<boolean>(() => readClientView());
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const [workersEnabled, setWorkersEnabled] = useState(false);
+  const [workers, setWorkers] = useState<WorkerSummary[]>([]);
+  const [workersError, setWorkersError] = useState<string | null>(null);
 
   const [providersBusy, setProvidersBusy] = useState(false);
   const [providersError, setProvidersError] = useState<string | null>(null);
@@ -64,6 +67,8 @@ export function App() {
   const [boardModalOpen, setBoardModalOpen] = useState(false);
 
   const toastTimer = useRef<number | null>(null);
+  const providersRequest = useRef(0);
+  const workersRequest = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -101,20 +106,56 @@ export function App() {
   }, [loading, selectedSlug, selectedBoard, openCardId]);
 
   const loadProviders = useCallback(async () => {
+    const id = ++providersRequest.current;
     setProvidersBusy(true);
     setProvidersError(null);
+    setWorkersError(null);
     try {
       const res = await api.providers();
+      if (id !== providersRequest.current) return;
       setProviders(res.providers);
+      const enabled = Boolean(res.workersEnabled);
+      setWorkersEnabled(enabled);
+      if (enabled) {
+        const wId = ++workersRequest.current;
+        try {
+          const workerRes = await api.workers();
+          if (wId !== workersRequest.current) return;
+          setWorkers(workerRes.workers);
+        } catch (err) {
+          if (wId === workersRequest.current) setWorkersError(errorMessage(err));
+        }
+      } else {
+        workersRequest.current++;
+        setWorkers([]);
+      }
     } catch (err) {
-      setProvidersError(errorMessage(err));
+      if (id === providersRequest.current) setProvidersError(errorMessage(err));
     } finally {
-      setProvidersBusy(false);
+      if (id === providersRequest.current) setProvidersBusy(false);
     }
   }, []);
 
+  const revokeWorker = useCallback(async (workerId: string) => {
+    await api.revokeWorker(workerId);
+    showToast("Revoked remote worker.");
+    const wId = ++workersRequest.current;
+    try {
+      const workerRes = await api.workers();
+      if (wId !== workersRequest.current) return;
+      setWorkers(workerRes.workers);
+      setWorkersError(null);
+    } catch (err) {
+      if (wId === workersRequest.current) setWorkersError(errorMessage(err));
+    }
+  }, [showToast]);
+
   useEffect(() => {
     void loadProviders();
+    return () => {
+      providersRequest.current++;
+      workersRequest.current++;
+    };
   }, [loadProviders]);
 
   function selectProduct(slug: string) {
@@ -375,6 +416,7 @@ export function App() {
           clientView={clientView}
           demo={demo}
           checkoutExists={productDetail?.checkoutExists ?? false}
+          workersEnabled={workersEnabled}
           requirePlanApproval={productDetail?.manifest.rules.requirePlanApproval ?? true}
           maxPlanSize={productDetail?.manifest.rules.maxPlanSize}
           providers={providers}
@@ -388,11 +430,15 @@ export function App() {
           productName={currentProduct?.name ?? null}
           defaultRoute={productDetail?.manifest.route ?? null}
           providers={providers}
+          workersEnabled={workersEnabled}
+          workers={workers}
+          workersError={workersError}
           error={providersError}
           busy={providersBusy}
           onClose={() => setProvidersOpen(false)}
           onRefresh={() => void loadProviders()}
           onSaveRoute={selectedSlug ? saveRoute : undefined}
+          onRevokeWorker={workersEnabled ? revokeWorker : undefined}
         />
       ) : null}
 

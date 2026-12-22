@@ -132,6 +132,7 @@ export interface StartRunRequest {
   mode?: RunMode;
   dryRun?: boolean;
   publishPr?: boolean;
+  remote?: boolean;
 }
 
 export interface RunDetailResponse {
@@ -141,6 +142,7 @@ export interface RunDetailResponse {
 
 export interface ProvidersResponse {
   providers: ProviderHealth[];
+  workersEnabled?: boolean;
 }
 
 export interface WorkerSummary {

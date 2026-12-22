@@ -1,7 +1,14 @@
-import { useEffect, useState } from "react";
-import { API_PROVIDER_IDS, CLI_PROVIDER_IDS, type ProviderHealth, type ProviderId, type RouteConfig } from "@infinite-arms/shared";
+import { useEffect, useRef, useState } from "react";
+import {
+  API_PROVIDER_IDS,
+  CLI_PROVIDER_IDS,
+  type ProviderHealth,
+  type ProviderId,
+  type RouteConfig,
+  type WorkerSummary
+} from "@infinite-arms/shared";
 import { errorMessage } from "./api";
-import { authModeLabel, sameUnderlyingVendor } from "./copy";
+import { authModeLabel, sameUnderlyingVendor, workerDetailSummary, workerStatusLabel } from "./copy";
 import { Banner, Dialog } from "./dialog";
 import { RouteFields, normalizeRoute } from "./route-fields";
 
@@ -9,31 +16,61 @@ export function ProvidersDrawer({
   productName,
   defaultRoute,
   providers,
+  workersEnabled = false,
+  workers = [],
+  workersError = null,
   error,
   busy,
   onClose,
   onRefresh,
-  onSaveRoute
+  onSaveRoute,
+  onRevokeWorker
 }: {
   productName: string | null;
   defaultRoute: RouteConfig | null;
   providers: ProviderHealth[];
+  workersEnabled?: boolean;
+  workers?: WorkerSummary[];
+  workersError?: string | null;
   error: string | null;
   busy: boolean;
   onClose: () => void;
   onRefresh: () => void;
   onSaveRoute?: (route: RouteConfig, applyToIdleCards: boolean) => Promise<void>;
+  onRevokeWorker?: (workerId: string) => Promise<void>;
 }) {
   const grouped = groupProviders(providers);
   const [draft, setDraft] = useState<RouteConfig | null>(defaultRoute);
   const [applyToIdleCards, setApplyToIdleCards] = useState(true);
   const [saving, setSaving] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const revokeButtonRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const returnFocusWorkerId = useRef<string | null>(null);
 
   useEffect(() => {
     setDraft(defaultRoute);
     setRouteError(null);
   }, [defaultRoute, productName]);
+
+  useEffect(() => {
+    if (confirmRevokeId && !workers.some((w) => w.id === confirmRevokeId && w.status !== "revoked")) {
+      setConfirmRevokeId(null);
+    }
+  }, [confirmRevokeId, workers]);
+
+  useEffect(() => {
+    if (confirmRevokeId) {
+      confirmButtonRef.current?.focus();
+    } else if (returnFocusWorkerId.current) {
+      const targetId = returnFocusWorkerId.current;
+      returnFocusWorkerId.current = null;
+      revokeButtonRefs.current.get(targetId)?.focus();
+    }
+  }, [confirmRevokeId]);
 
   async function saveRoute() {
     if (!draft || !onSaveRoute) return;
@@ -53,8 +90,22 @@ export function ProvidersDrawer({
     }
   }
 
+  async function revokeWorker(workerId: string) {
+    if (!onRevokeWorker) return;
+    setRevokingId(workerId);
+    setRevokeError(null);
+    try {
+      await onRevokeWorker(workerId);
+      setConfirmRevokeId(null);
+    } catch (err) {
+      setRevokeError(errorMessage(err));
+    } finally {
+      setRevokingId(null);
+    }
+  }
+
   return (
-    <Dialog className="drawer" title="Runtimes & default route" busy={busy || saving} onClose={onClose}>
+    <Dialog className="drawer" title="Runtimes & default route" busy={busy || saving || Boolean(revokingId)} onClose={onClose}>
       <div className="stack">
         {productName && draft && onSaveRoute ? (
           <section className="group">
@@ -85,11 +136,86 @@ export function ProvidersDrawer({
 
         <div className="row-between">
           <p className="hint">Presence only. No balances, no secret fields.</p>
-          <button type="button" onClick={onRefresh} disabled={busy}>
+          <button
+            type="button"
+            onClick={() => {
+              setRevokeError(null);
+              setConfirmRevokeId(null);
+              onRefresh();
+            }}
+            disabled={busy || revokingId !== null}
+          >
             {busy ? "Checking…" : "Check again"}
           </button>
         </div>
         <Banner message={error} />
+        {workersEnabled ? (
+          <section className="group">
+            <h3>Remote workers</h3>
+            <Banner message={revokeError ?? workersError} />
+            {workers.length === 0 ? (
+              <p className="empty">No remote workers enrolled yet.</p>
+            ) : (
+              workers.map((worker) => (
+                <div key={worker.id} className="runtime worker-row">
+                  <span className={worker.status === "online" ? "dot ready" : "dot"} aria-hidden="true" />
+                  <span className="runtime-name worker-name" title={worker.name}>{worker.name}</span>
+                  <span className="badge">{workerStatusLabel(worker.status)}</span>
+                  {worker.status !== "revoked" && onRevokeWorker ? (
+                    <span className="worker-actions">
+                      {confirmRevokeId === worker.id ? (
+                        <>
+                          <button
+                            ref={confirmButtonRef}
+                            type="button"
+                            aria-label={`Confirm revoke ${worker.name}`}
+                            disabled={revokingId !== null}
+                            onClick={() => void revokeWorker(worker.id)}
+                          >
+                            {revokingId === worker.id ? "Revoking…" : "Confirm revoke"}
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost"
+                            aria-label={`Cancel revoking ${worker.name}`}
+                            disabled={revokingId !== null}
+                            onClick={() => {
+                              returnFocusWorkerId.current = worker.id;
+                              setConfirmRevokeId(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          ref={(node) => {
+                            if (node) revokeButtonRefs.current.set(worker.id, node);
+                            else revokeButtonRefs.current.delete(worker.id);
+                          }}
+                          type="button"
+                          className="ghost"
+                          aria-label={`Revoke ${worker.name}`}
+                          disabled={revokingId !== null}
+                          onClick={() => {
+                            setRevokeError(null);
+                            setConfirmRevokeId(worker.id);
+                          }}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </span>
+                  ) : null}
+                  <span className="runtime-detail worker-detail">{workerDetailSummary(worker)}</span>
+                </div>
+              ))
+            )}
+            <p className="hint">
+              Workers authenticate with hashed tokens from POST /api/workers/enrolments. Tokens are never shown here.
+            </p>
+          </section>
+        ) : null}
         <ProviderGroup title="Local subscriptions on this Mac" rows={grouped.local} empty="Nothing reported for this Mac." />
         <ProviderGroup title="API keys & ToothFairyAI" rows={grouped.api} empty="No key slots reported." />
         <section className="group">
