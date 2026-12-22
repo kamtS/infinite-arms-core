@@ -10,7 +10,9 @@ import type {
   RouteConfig,
   RouteRole,
   Run,
-  RunStatus
+  RunStatus,
+  WorkerStatus,
+  WorkerSummary
 } from "@infinite-arms/shared";
 
 const OPERATOR_COLUMNS: Record<ColumnId, string> = {
@@ -240,4 +242,34 @@ export function remoteRunSummary(run: Pick<Run, "remote" | "worker">): string | 
     case "finished":
       return workerName ? `Remote worker: ${workerName}` : "Remote run";
   }
+}
+
+export function workerStatusLabel(status: WorkerStatus): string {
+  switch (status) {
+    case "online":
+      return "Online";
+    case "stale":
+      return "Stale";
+    case "revoked":
+      return "Revoked";
+  }
+}
+
+export function workerDetailSummary(
+  worker: Pick<WorkerSummary, "status" | "capacity" | "lastHeartbeatAgeSeconds" | "activeRuns">
+): string {
+  const heartbeat = worker.lastHeartbeatAgeSeconds === null
+    ? "no heartbeat yet"
+    : `last heartbeat ${formatAgeSeconds(worker.lastHeartbeatAgeSeconds)}`;
+  if (worker.status === "revoked") {
+    return worker.lastHeartbeatAgeSeconds === null
+      ? "No heartbeat recorded"
+      : `Last heartbeat ${formatAgeSeconds(worker.lastHeartbeatAgeSeconds)}`;
+  }
+  const load = `${worker.capacity.activeRuns}/${worker.capacity.maxConcurrentRuns} active`;
+  if (worker.activeRuns.length > 0) {
+    const runs = worker.activeRuns.map((run) => `${run.productSlug} (${run.status})`).join(", ");
+    return `${load} · ${runs} · ${heartbeat}`;
+  }
+  return `${load} · ${heartbeat}`;
 }

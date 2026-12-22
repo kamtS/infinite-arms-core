@@ -662,6 +662,30 @@ dialog.modal {
   background: var(--page);
 }
 
+.runtime.worker-row {
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  row-gap: 4px;
+}
+
+.worker-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-detail {
+  grid-column: 2 / -1;
+}
+
+.worker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+
 .dot {
   width: 8px;
   height: 8px;

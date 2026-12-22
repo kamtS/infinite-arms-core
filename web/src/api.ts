@@ -29,6 +29,7 @@ import type {
   UpdateProductRouteResponse,
   UpdateProductSupportRequest,
   UpdateProductSupportResponse,
+  WorkersResponse,
   WrapProductRequest
 } from "@infinite-arms/shared";
 
@@ -428,6 +429,17 @@ export const api = {
 
   providers(): Promise<ProvidersResponse> {
     return request("/api/providers").then(({ parsed }) => parsed as ProvidersResponse);
+  },
+
+  workers(): Promise<WorkersResponse> {
+    return request("/api/workers").then(({ parsed }) => parsed as WorkersResponse);
+  },
+
+  revokeWorker(workerId: string): Promise<void> {
+    return request(`/api/workers/${encodeURIComponent(workerId)}/revoke`, {
+      method: "POST",
+      json: {}
+    }).then(() => undefined);
   },
 
   sync(slug: string): Promise<SyncResponse> {

@@ -249,7 +249,7 @@ export function createHttp({
     res.status(204).end();
   });
 
-  api.get("/providers", (_req, res) => res.json({ providers: providers.discover() }));
+  api.get("/providers", (_req, res) => res.json({ providers: providers.discover(), workersEnabled }));
 
   api.get("/products/:slug/digest/preview", (req, res) => {
     const { manifest } = product(req.params.slug);

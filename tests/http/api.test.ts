@@ -730,6 +730,10 @@ describe("Infinite Arms API", () => {
   it("keeps worker endpoints disabled by default", async () => {
     await client.post("/api/workers/enrolments").send({}).expect(404);
     await client.post("/api/worker/v1/enrol").send({}).expect(404);
+    const providersOff = await client.get("/api/providers").expect(200);
+    expect(providersOff.body.workersEnabled).toBe(false);
+    const providersOn = await request(makeApp({ workersEnabled: true })).get("/api/providers").expect(200);
+    expect(providersOn.body.workersEnabled).toBe(true);
   });
 
   it("reports worker status, active runs, and per-run lease observability", async () => {

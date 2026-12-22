@@ -8,15 +8,24 @@ export function latestRun(runs: Run[]): Run | null {
   return ordered.find((run) => isActiveRunStatus(run.status)) ?? ordered[0] ?? null;
 }
 
+export function defaultUseRemote(opts: {
+  workersEnabled: boolean;
+  demo: boolean;
+  checkoutExists: boolean;
+}): boolean {
+  return Boolean(opts.workersEnabled && !opts.demo && !opts.checkoutExists);
+}
+
 export function runControls(card: Card, opts: {
   active: boolean;
   demo: boolean;
   checkoutExists: boolean;
   requirePlanApproval: boolean;
+  remote?: boolean;
 }) {
   const planBlock = opts.active
     ? "A run is already going."
-    : !opts.demo && !opts.checkoutExists ? "The checkout folder is missing." : null;
+    : !opts.demo && !opts.remote && !opts.checkoutExists ? "The checkout folder is missing." : null;
   const needsPlan = opts.requirePlanApproval && card.planApproval !== "approved";
   const runBlock = planBlock ?? (needsPlan
     ? card.planApproval === "none" ? "Generate a plan first." : "Review and approve the plan in Artifacts before you start a run."
@@ -44,7 +53,10 @@ export function useCardRun(cardId: string, onCard: (card: Card) => void) {
       setError(null);
       if (run) {
         const result = await api.run(run.id);
-        if (id === request.current) setFiles({ runId: run.id, artifacts: result.artifacts });
+        if (id === request.current) {
+          setLatest(result.run);
+          setFiles({ runId: run.id, artifacts: result.artifacts });
+        }
       }
     } catch (err) {
       if (id === request.current) setError(errorMessage(err));
