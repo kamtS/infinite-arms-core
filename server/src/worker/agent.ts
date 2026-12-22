@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import {
   buildDefaultManifest,
@@ -36,7 +37,7 @@ import {
   snapshotWorktree,
   worktreePathFor
 } from "../orchestrator/worktree.js";
-import { sanitizeOutput } from "../redact.js";
+import { redactPrivatePaths, sanitizeOutput } from "../redact.js";
 import { runCli, scrubEnv } from "../providers/cli.js";
 import { WorkerApiError, type WorkerAssignment, type WorkerClient, type WorkerEvent, type WorkerResult } from "./client.js";
 
@@ -316,12 +317,12 @@ class RunReporter {
     private readonly client: WorkerClient,
     private readonly runId: string,
     private readonly leaseId: string,
-    private readonly env: NodeJS.ProcessEnv | undefined,
+    clean: (text: string) => string,
     private readonly progressFlushMs: number,
     private readonly controlPollMs: number,
     private readonly retryDelayMs: number
   ) {
-    this.clean = (text: string) => sanitizeOutput(text, this.env);
+    this.clean = clean;
     if (this.controlPollMs > 0) this.scheduleControl();
   }
 
@@ -571,7 +572,13 @@ type PhaseOutcome =
  */
 export async function executeAssignment(options: ExecuteAssignmentOptions): Promise<WorkerRunOutcome> {
   const { client, assignment, product, providers, env } = options;
-  const clean = (text: string) => sanitizeOutput(text, env);
+  let worktree = "";
+  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir();
+  const clean = (text: string) => redactPrivatePaths(sanitizeOutput(text, env), {
+    worktree: worktree || undefined,
+    checkout: product.checkout,
+    home
+  });
   const retryDelayMs = options.resultRetryDelayMs ?? DEFAULT_RESULT_RETRY_DELAY_MS;
   const skipFetch = env?.FACTORY_SKIP_FETCH === "1";
 
@@ -579,7 +586,7 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
     client,
     assignment.runId,
     assignment.leaseId,
-    env,
+    clean,
     options.progressFlushMs ?? DEFAULT_PROGRESS_FLUSH_MS,
     options.controlPollMs ?? DEFAULT_CONTROL_POLL_MS,
     retryDelayMs
@@ -597,7 +604,6 @@ export async function executeAssignment(options: ExecuteAssignmentOptions): Prom
   const card = cardFromAssignment(assignment);
   const boardVerify = assignment.rules.boardVerify ?? [];
 
-  let worktree = "";
   let createdWorktree = false;
   let linked: string[] = [];
   let resolvedBaseSha = "";

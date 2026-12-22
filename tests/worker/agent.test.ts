@@ -301,18 +301,24 @@ describe("worker agent", () => {
     expect(gitSync(repoCheckout, ["show", `${buildRun.branch}:src/app.ts`])).toContain("value = 2");
   });
 
-  it("redacts secrets seeded in the worker environment across all logs and artifacts", async () => {
+  it("redacts secrets seeded in the worker environment and private host paths across all logs and artifacts", async () => {
+    const fakeHome = "/Users/example-worker";
+    const fakeWorkerToken = "worker-env-token-secret-123456";
     const workerEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      HOME: fakeHome,
       GITHUB_TOKEN: FAKE_GH_SECRET,
-      OPENAI_API_KEY: FAKE_OPENAI_SECRET
+      OPENAI_API_KEY: FAKE_OPENAI_SECRET,
+      INFINITE_ARMS_WORKER_TOKEN: fakeWorkerToken
     };
+    const seenWorktrees: string[] = [];
     const providers = makeProviders(async (ctx) => {
-      ctx.onLog("stdout", `leaked ${FAKE_GH_SECRET} and ${FAKE_OPENAI_SECRET}\n`);
+      seenWorktrees.push(ctx.cwd);
+      ctx.onLog("stdout", `leaked ${FAKE_GH_SECRET} ${FAKE_OPENAI_SECRET} ${fakeWorkerToken} in ${ctx.cwd} (${fakeHome}/.codex/config.toml)\n`);
       if (ctx.role === "planner") {
         return {
           ok: true,
-          output: `${VALID_PLAN}\nNote: ${FAKE_GH_SECRET} ${FAKE_OPENAI_SECRET}`,
+          output: `${VALID_PLAN}\nNote: ${FAKE_GH_SECRET} ${FAKE_OPENAI_SECRET} ${fakeWorkerToken} ${ctx.cwd} ${fakeHome}/.codex/config.toml`,
           exitCode: 0,
           provider: ctx.provider,
           model: ctx.model,
@@ -323,7 +329,7 @@ describe("worker agent", () => {
         writeFileSync(path.join(ctx.cwd, "src", "app.ts"), "export const value = 2;\n");
         return {
           ok: true,
-          output: `Built with ${FAKE_GH_SECRET} and ${FAKE_OPENAI_SECRET}`,
+          output: `Built with ${FAKE_GH_SECRET} and ${FAKE_OPENAI_SECRET} at ${ctx.cwd}`,
           exitCode: 0,
           provider: ctx.provider,
           model: ctx.model,
@@ -332,7 +338,7 @@ describe("worker agent", () => {
       }
       return {
         ok: true,
-        output: `Reviewed using ${FAKE_OPENAI_SECRET}\nVERDICT: PASS`,
+        output: `Reviewed using ${FAKE_OPENAI_SECRET} from ${repoCheckout}\nVERDICT: PASS`,
         exitCode: 0,
         provider: ctx.provider,
         model: ctx.model,
@@ -340,7 +346,7 @@ describe("worker agent", () => {
       };
     });
 
-    const { agent } = await enrolAgent("worker-redact", providers, { env: workerEnv });
+    const { agent, creds } = await enrolAgent("worker-redact", providers, { env: workerEnv });
     const card = await createCard("Redact secrets");
 
     const planRun = (await request(baseUrl)
@@ -362,11 +368,19 @@ describe("worker agent", () => {
       .expect(202)).body.run;
     await agent.claimAndRunOne();
 
+    expect(seenWorktrees.length).toBeGreaterThan(0);
     for (const runId of [planRun.id, buildRun.id]) {
       const events = JSON.stringify(store.listRunEvents(runId));
       expect(events).not.toContain(FAKE_GH_SECRET);
       expect(events).not.toContain(FAKE_OPENAI_SECRET);
+      expect(events).not.toContain(fakeWorkerToken);
+      expect(events).not.toContain(creds.token);
+      expect(events).not.toContain(fakeHome);
+      expect(events).not.toContain(repoCheckout);
+      for (const wt of seenWorktrees) expect(events).not.toContain(wt);
       expect(events).toContain("[redacted]");
+      expect(events).toContain("<worktree>");
+      expect(events).toContain("~/.codex/config.toml");
     }
     for (const [runId, name] of [
       [planRun.id, "plan"],
@@ -381,6 +395,11 @@ describe("worker agent", () => {
         .expect(200);
       expect(res.text).not.toContain(FAKE_GH_SECRET);
       expect(res.text).not.toContain(FAKE_OPENAI_SECRET);
+      expect(res.text).not.toContain(fakeWorkerToken);
+      expect(res.text).not.toContain(creds.token);
+      expect(res.text).not.toContain(fakeHome);
+      expect(res.text).not.toContain(repoCheckout);
+      for (const wt of seenWorktrees) expect(res.text).not.toContain(wt);
     }
   });
 

@@ -11,6 +11,7 @@ import {
   stripAnsi,
   truncateOutput
 } from "../../server/src/providers/cli.js";
+import { redactPrivatePaths } from "../../server/src/redact.js";
 import { claudeArgs } from "../../server/src/providers/claude.js";
 import { codexArgs } from "../../server/src/providers/codex.js";
 import { cursorArgs } from "../../server/src/providers/cursor.js";
@@ -101,6 +102,37 @@ describe("output hygiene", () => {
     expect(out).not.toMatch(/sk-ant|ghp_A|github_pat_1|rk_live|re_1234/);
     expect(out.match(/\[redacted\]/g)).toHaveLength(5);
     expect(redactSecrets("short sk-abc stays")).toBe("short sk-abc stays");
+  });
+
+  it("redacts worker and enrolment tokens from env and private worker paths", () => {
+    const env = {
+      INFINITE_ARMS_WORKER_TOKEN: "worker-bearer-secret-987654",
+      INFINITE_ARMS_ENROLMENT_TOKEN: "enrol-once-secret-123456"
+    };
+    const out = redactSecrets("auth worker-bearer-secret-987654 enrol enrol-once-secret-123456", env);
+    expect(out).toBe("auth [redacted] enrol [redacted]");
+
+    const cleaned = redactPrivatePaths(
+      [
+        "user (/Users/example-worker/.codex/config.toml): warn",
+        "Worktree ready at /Users/example-worker/src/acme/.worktrees/factory-123/src/app.ts:10",
+        "checkout /Users/example-worker/src/acme ok",
+        "markdown `/Users/example-worker/src/acme` and /Users/example-worker/src/acme.",
+        "sibling /Users/example-worker-two/keep stays"
+      ].join("\n"),
+      {
+        home: "/Users/example-worker",
+        checkout: "/Users/example-worker/src/acme",
+        worktree: "/Users/example-worker/src/acme/.worktrees/factory-123"
+      }
+    );
+    expect(cleaned).toBe([
+      "user (~/.codex/config.toml): warn",
+      "Worktree ready at <worktree>/src/app.ts:10",
+      "checkout <checkout> ok",
+      "markdown `<checkout>` and <checkout>.",
+      "sibling /Users/example-worker-two/keep stays"
+    ].join("\n"));
   });
 
   it("strips ANSI codes and truncates at 200,000 chars", () => {
