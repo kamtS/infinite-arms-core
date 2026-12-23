@@ -63,7 +63,7 @@ The UI preserves the filename of an existing product config when saving edits. I
 
 The included [`Dockerfile`](../Dockerfile) builds `shared`, `server`, and `web` in a multi-stage `node:22-bookworm-slim` image, runs as the non-root `node` user, and checks `http://127.0.0.1:4317/api/health`.
 
-The image includes the demo products, Git, and the compiled API, CLI and web app. Supply your own runner binaries and authentication for real builds. Publishing draft PRs also needs `gh` in the runtime image.
+The image includes the demo products, Git, and the compiled API, CLI and web app. Supply your own runner binaries and authentication for real local builds (local draft PR publishing also needs `gh`). In remote-worker coordinator mode, the container needs no local provider CLIs or product checkouts and opens draft PRs through the GitHub API using `GITHUB_TOKEN`.
 
 ### Launch with loopback-only binding
 
@@ -76,6 +76,11 @@ FACTORY_MODE=live
 INFINITE_ARMS_UI=on
 INFINITE_ARMS_ALLOW_REMOTE=1
 INFINITE_ARMS_API_TOKEN=replace-with-a-long-random-secret
+# Optional: set behind a reverse proxy (hop count or trusted CIDR/loopback)
+INFINITE_ARMS_TRUST_PROXY=
+# Optional: set to 1 to run as a remote-worker coordinator
+INFINITE_ARMS_WORKERS_ENABLED=
+INFINITE_ARMS_WORKER_QUEUE_TIMEOUT_MS=0
 GITHUB_TOKEN=
 ```
 
@@ -99,7 +104,13 @@ To serve the API without the web UI, run
 INFINITE_ARMS_UI=off docker compose up -d --build
 ```
 
-This setting only controls static assets. Run the daemon separately for continuous board polling.
+This setting only controls static assets. Run the board sync or daemon separately for continuous polling (inside the built container, invoke the compiled CLI directly because `tsx` is omitted from the production image):
+
+```bash
+docker compose exec infinite-arms node server/dist/cli.js sync <product-slug>
+# or one-shot polling pass:
+docker compose exec infinite-arms node server/dist/cli.js daemon --once
+```
 
 ## 3. Private VPS with VPN or TLS Reverse Proxy + Bearer Token
 

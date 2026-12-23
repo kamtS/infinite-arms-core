@@ -24,6 +24,10 @@ services:
       INFINITE_ARMS_UI: "${INFINITE_ARMS_UI:-on}"
       INFINITE_ARMS_ALLOW_REMOTE: "${INFINITE_ARMS_ALLOW_REMOTE:-}"
       INFINITE_ARMS_API_TOKEN: "${INFINITE_ARMS_API_TOKEN:-}"
+      INFINITE_ARMS_TRUST_PROXY: "${INFINITE_ARMS_TRUST_PROXY:-}"
+      # Opt-in remote worker coordinator settings (single-host default when unset)
+      INFINITE_ARMS_WORKERS_ENABLED: "${INFINITE_ARMS_WORKERS_ENABLED:-}"
+      INFINITE_ARMS_WORKER_QUEUE_TIMEOUT_MS: "${INFINITE_ARMS_WORKER_QUEUE_TIMEOUT_MS:-0}"
       # Optional board adapter credentials
       GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
       TRELLO_API_KEY: "${TRELLO_API_KEY:-}"
