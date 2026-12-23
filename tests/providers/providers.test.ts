@@ -12,10 +12,12 @@ import {
   truncateOutput
 } from "../../server/src/providers/cli.js";
 import { redactPrivatePaths } from "../../server/src/redact.js";
+import { ANTIGRAVITY_NO_TOOLS_NOTE } from "../../server/src/providers/antigravity.js";
 import { claudeArgs } from "../../server/src/providers/claude.js";
 import { codexArgs } from "../../server/src/providers/codex.js";
 import { cursorArgs } from "../../server/src/providers/cursor.js";
 import { discoverProviders } from "../../server/src/providers/discover.js";
+import { ANTIGRAVITY_NO_TOOLS_NOTE } from "../../server/src/providers/antigravity.js";
 import { createProviders } from "../../server/src/providers/registry.js";
 import { parseTfcodeJsonl, tfcodeArgs } from "../../server/src/providers/tfcode.js";
 
@@ -333,7 +335,7 @@ describe("Antigravity", () => {
     expect(JSON.parse(result.output)).toEqual({
       args: ["--print=", "--input-format", "stream-json", "--output-format", "stream-json",
         "--mode", "plan", "--sandbox", "--model", request.model],
-      input: { event: "user", message: { content: request.prompt } }
+      input: { event: "user", message: { content: `${request.prompt}\n\n${ANTIGRAVITY_NO_TOOLS_NOTE}` } }
     });
     expect((await reg.run({ ...request, role: "builder", readOnly: false })).blockedReason).toMatch(/cannot run write phases/);
     expect((await reg.run({ ...request, model: "--flag" })).blockedReason).toMatch(/flag/);
@@ -346,6 +348,14 @@ describe("Antigravity", () => {
     expect(result.ok).toBe(false);
     expect(result.output).not.toContain("PASS");
     expect(result.output).toContain("result status ERROR");
+  });
+
+  it("names an empty successful response", async () => {
+    const bin = fakeBin("agy-empty", 'console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",response:""}}))');
+    const reg = createProviders({ ...BASE_ENV, FACTORY_ANTIGRAVITY_BIN: bin });
+    const result = await reg.run(ctx({ provider: "antigravity" }));
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain("result status SUCCESS with an empty response");
   });
 
   it("says why a run ended without a terminal result", async () => {

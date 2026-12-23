@@ -1,6 +1,10 @@
 import { CLI_SPECS } from "./discover.js";
 import { blockedResult, modelProblem, runLocalCli, toResult, type ProviderAdapter } from "./types.js";
 
+// Headless plan mode auto-denies command tools, and a turn that tries one ends with an empty response.
+export const ANTIGRAVITY_NO_TOOLS_NOTE =
+  "No shell commands are available in this session. Judge only from the text above; do not run commands or open tools.";
+
 export const runAntigravity: ProviderAdapter = async (ctx, env) => {
   if (!ctx.readOnly || ctx.role === "builder") {
     return blockedResult(ctx, "Antigravity supports planning and review only.", "subscription");
@@ -15,7 +19,7 @@ export const runAntigravity: ProviderAdapter = async (ctx, env) => {
   }, env, {
     args: ["--print=", "--input-format", "stream-json", "--output-format", "stream-json",
       "--mode", "plan", "--sandbox", ...(ctx.model ? ["--model", ctx.model] : [])],
-    stdin: JSON.stringify({ event: "user", message: { content: ctx.prompt } }) + "\n"
+    stdin: JSON.stringify({ event: "user", message: { content: `${ctx.prompt}\n\n${ANTIGRAVITY_NO_TOOLS_NOTE}` } }) + "\n"
   });
   if (outcome.kind === "blocked") return outcome.result;
   const { run } = outcome;
@@ -28,7 +32,8 @@ export const runAntigravity: ProviderAdapter = async (ctx, env) => {
     const status = String(last.result?.status ?? "missing").slice(0, 40);
     if (last.result?.status === "SUCCESS") response = last.result.response;
     const detail = [last.result?.error, last.result?.message].find((v) => typeof v === "string" && v.trim());
-    why = `result status ${status}${typeof detail === "string" ? `: ${detail.trim().slice(0, 500)}` : ""}`;
+    const empty = last.result?.status === "SUCCESS" ? " with an empty response" : "";
+    why = `result status ${status}${empty}${typeof detail === "string" ? `: ${detail.trim().slice(0, 500)}` : ""}`;
   } else if (lines.length) {
     why = `last event was ${last ? `"${String(last.event ?? "unknown").slice(0, 40)}"` : "not JSON"} after ${lines.length} line(s)`;
   }
